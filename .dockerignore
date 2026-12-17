@@ -1,0 +1,10 @@
+.venv
+.git
+.pytest_cache
+__pycache__
+.env
+data/*.duckdb
+data/*.sqlite
+data/*.sqlite-*
+exports
+*.pdf

@@ -1,0 +1,59 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+
+def connect_duckdb(path: Path | str, read_only: bool = False):
+    return duckdb.connect(str(path), read_only=read_only)
+
+
+def table_exists(conn, table: str) -> bool:
+    row = conn.execute(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
+        [table],
+    ).fetchone()
+    return bool(row and row[0] > 0)
+
+
+def database_ready(path: Path) -> bool:
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    try:
+        conn = connect_duckdb(path, read_only=True)
+        try:
+            ready = table_exists(conn, "daily_sales") and table_exists(conn, "purchase_invoices")
+            if not ready:
+                return False
+            count = conn.execute("SELECT COUNT(*) FROM daily_sales").fetchone()[0]
+            return int(count) > 0
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def ensure_database(settings, force: bool = False) -> Path:
+    from .ingest import ingest_workbook
+
+    if force or not database_ready(settings.duckdb_path):
+        ingest_workbook(settings)
+    return settings.duckdb_path
+
+
+def jsonable(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(k): jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [jsonable(item) for item in value]
+    return value
