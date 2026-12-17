@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 from dataclasses import dataclass
 from pathlib import Path
+
+DEFAULT_CLOUDFLARE_STT_MODEL = "@cf/openai/whisper-large-v3-turbo"
 
 
 def repo_root() -> Path:
@@ -29,10 +32,15 @@ class Settings:
     export_dir: Path
     llm_model: str | None = None
     llm_provider: str = "openai"
+    llm_base_url: str | None = None
     llm_api_key: str | None = None
     openai_api_key: str | None = None
     telegram_bot_token: str | None = None
     telegram_webhook_secret: str | None = None
+    stt_provider: str = "auto"
+    cloudflare_account_id: str | None = None
+    cloudflare_api_token: str | None = None
+    cloudflare_stt_model: str = DEFAULT_CLOUDFLARE_STT_MODEL
     whisper_model: str = "base"
     langsmith_tracing: bool = False
     langsmith_api_key: str | None = None
@@ -51,8 +59,33 @@ class Settings:
         return self.llm_api_key or self.openai_api_key
 
     @property
+    def effective_llm_base_url(self) -> str | None:
+        value = (self.llm_base_url or "").strip()
+        return value or None
+
+    @property
     def langsmith_enabled(self) -> bool:
         return bool(self.langsmith_tracing and self.langsmith_api_key)
+
+    @property
+    def effective_stt_provider(self) -> str:
+        requested = (self.stt_provider or "auto").strip().lower()
+        if requested in {"cloudflare", "openai", "local"}:
+            return requested
+        if self.cloudflare_account_id and self.cloudflare_api_token:
+            return "cloudflare"
+        if self.openai_api_key:
+            return "openai"
+        return "local"
+
+    @property
+    def stt_configured(self) -> bool:
+        provider = self.effective_stt_provider
+        if provider == "cloudflare":
+            return bool(self.cloudflare_account_id and self.cloudflare_api_token)
+        if provider == "openai":
+            return bool(self.openai_api_key)
+        return importlib.util.find_spec("faster_whisper") is not None
 
 
 def _truthy(value: str | None) -> bool:
@@ -154,10 +187,15 @@ def get_settings(root: Path | None = None) -> Settings:
         export_dir=export_dir,
         llm_model=os.getenv("LLM_MODEL") or None,
         llm_provider=os.getenv("LLM_PROVIDER", "openai"),
+        llm_base_url=os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL") or None,
         llm_api_key=os.getenv("LLM_API_KEY") or None,
         openai_api_key=os.getenv("OPENAI_API_KEY") or None,
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN") or None,
         telegram_webhook_secret=os.getenv("TELEGRAM_WEBHOOK_SECRET") or None,
+        stt_provider=os.getenv("STT_PROVIDER", "auto"),
+        cloudflare_account_id=os.getenv("CLOUDFLARE_ACCOUNT_ID") or None,
+        cloudflare_api_token=os.getenv("CLOUDFLARE_API_TOKEN") or None,
+        cloudflare_stt_model=os.getenv("CLOUDFLARE_STT_MODEL") or DEFAULT_CLOUDFLARE_STT_MODEL,
         whisper_model=os.getenv("WHISPER_MODEL", "base"),
         langsmith_tracing=_truthy(langsmith_tracing_raw),
         langsmith_api_key=langsmith_api_key,

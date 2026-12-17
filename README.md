@@ -32,7 +32,7 @@ Those definitions live in **curated DuckDB views**. The agent has just two LangC
 - **Agent:** LangGraph `StateGraph` with SQLite checkpointing per chat; LangChain chat model tool-calling (`init_chat_model` + `StructuredTool`)
 - **Data:** `openpyxl` ingestion into DuckDB; `Decimal` source values; 22 curated views
 - **Channels:** Telegram Bot API (`python-telegram-bot`, polling or webhook), FastAPI, CLI
-- **Voice:** OpenAI Whisper API if `OPENAI_API_KEY` is set, otherwise local `faster-whisper`
+- **Voice:** Cloudflare Workers AI Whisper (`whisper-large-v3-turbo`, free daily allowance), OpenAI Whisper API, or local `faster-whisper`, selected by `STT_PROVIDER` (`auto` by default)
 - **Exports:** ReportLab (PDF), python-docx (Word)
 - **Observability:** optional LangSmith tracing for LangGraph/LangChain runs (env-driven; off by default)
 - **Guardrails:** read-only SQL guard, row cap, query timeout/lock, input length cap, per-chat rate limit, numeric verification with retry/fallback
@@ -98,7 +98,7 @@ In `src/restaurant_agent/graph.py`, after the model drafts an answer, every `₹
 
 ### Golden values covered by tests
 
-Run `pytest -q` (32 tests).
+Run `pytest -q` (37 tests).
 
 - Best outlet, Nov 2026 by net sales: **Koramangala — ₹24,01,319**; runner-up **Indiranagar — ₹23,48,949**
 - Zomato Oct 2026 cash-due view: expected **₹24,20,192.77**, received **₹23,00,066.65**, shortfall **₹1,20,126.12**; bank deposits **₹23,00,066.65**; 40 settlements; biggest cash-due gap **Whitefield ₹64,964.27**
@@ -158,10 +158,26 @@ Raw tables remain queryable for questions not covered by views (`daily_sales`, `
 ## How AI is used
 
 - **LangGraph** owns the loop: `agent → tools → agent → finalize` with a conditional retry edge from `finalize → agent` for unverified amounts. Checkpointed state per chat gives follow-up memory ("What about September?", "Send that as a PDF").
-- **LangChain** provides the chat model (`init_chat_model`, e.g. `LLM_MODEL=gpt-4o-mini`, `LLM_PROVIDER=openai`, `OPENAI_API_KEY` or `LLM_API_KEY`; OpenRouter is also wired via `LLM_PROVIDER=openrouter` and `langchain-openrouter`) and `StructuredTool` definitions for `run_sql` and `export_last_result`, bound with `model.bind_tools(...)`. Other providers need their own LangChain integration package installed (for example `langchain-anthropic`).
+- **LangChain** provides the chat model (`init_chat_model`, e.g. `LLM_MODEL=gpt-4o-mini`, `LLM_PROVIDER=openai`, `OPENAI_API_KEY` or `LLM_API_KEY`; Gemini via `LLM_PROVIDER=google_genai` with `langchain-google-genai`; Groq via `LLM_PROVIDER=groq` with `langchain-groq`; OpenRouter via `LLM_PROVIDER=openrouter` with `langchain-openrouter`) and `StructuredTool` definitions for `run_sql` and `export_last_result`, bound with `model.bind_tools(...)`. Other OpenAI-compatible endpoints can be selected with `LLM_PROVIDER=openai` plus `LLM_BASE_URL`. Other native providers need their own LangChain integration package installed (for example `langchain-anthropic`).
 - The LLM decides which views to query, writes SQL, and explains results. It does not do the metric arithmetic; numbers are verified against tool output and rendered into the supporting table by deterministic code.
 - **An LLM key is required** for the agent to answer questions. Without it, `/health` still reports the database as ready and `/ask` returns a configuration message. Tests use a scripted fake chat model, so they run offline.
-- Voice notes need `OPENAI_API_KEY` (Whisper API) or the optional local `faster-whisper` package.
+- Voice notes use Cloudflare Workers AI if `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` are set, otherwise `OPENAI_API_KEY` (Whisper API), otherwise the optional local `faster-whisper` package (`STT_PROVIDER` can force `cloudflare`, `openai`, or `local`).
+
+## Voice transcription (Cloudflare Workers AI)
+
+Telegram voice notes are transcribed through Cloudflare's OpenAI-compatible Whisper model using the Workers AI REST API. It runs on Cloudflare's free plan (10,000 neurons/day, roughly 214 audio minutes/day on `@cf/openai/whisper-large-v3-turbo`) and adds no heavy packages to the Docker image.
+
+```env
+STT_PROVIDER=auto
+CLOUDFLARE_ACCOUNT_ID=your-account-id
+CLOUDFLARE_API_TOKEN=your-workers-ai-token
+CLOUDFLARE_STT_MODEL=@cf/openai/whisper-large-v3-turbo
+```
+
+- Create the token at Cloudflare dashboard → **Workers AI** → **Use REST API** → **Create a Workers AI API Token** (the template grants the `Workers AI - Read` and `Workers AI - Edit` permissions).
+- `STT_PROVIDER=auto` picks Cloudflare when both values are set, then OpenAI when `OPENAI_API_KEY` is set, then local `faster-whisper`.
+- Errors are reported concisely (HTTP status plus Cloudflare's error message) and never include the token.
+- `GET /health` reports `voice_provider` and `voice_configured`.
 
 ## Observability (LangSmith)
 
@@ -179,6 +195,28 @@ LANGSMITH_PROJECT=restaurant-finance-agent
 - `LANGSMITH_API_KEY` is separate from `LLM_API_KEY`/`OPENAI_API_KEY`.
 - `GET /health` reports `langsmith_enabled` and `langsmith_project`.
 - The LangSmith SDK is a dependency of `langchain-core` and is listed explicitly in `requirements.txt`; tests run offline with tracing disabled.
+
+## LLM providers
+
+`init_chat_model` is used with `LLM_PROVIDER`. Recommended free-tier setups use the native LangChain integrations:
+
+```env
+# Google AI Studio / Gemini API free tier (native provider; supports tool calling)
+LLM_MODEL=gemini-2.5-flash
+LLM_PROVIDER=google_genai
+LLM_API_KEY=your-google-ai-studio-key
+
+# Groq free tier (native provider)
+LLM_MODEL=openai/gpt-oss-120b
+LLM_PROVIDER=groq
+LLM_API_KEY=your-groq-key
+```
+
+- `langchain-google-genai` and `langchain-groq` are included in `requirements.txt`.
+- Use `LLM_PROVIDER=openai` only for OpenAI or generic OpenAI-compatible APIs, optionally with `LLM_BASE_URL` (or `OPENAI_BASE_URL`); `LLM_BASE_URL` is ignored for other providers.
+- Gemini's OpenAI-compatible endpoint is not recommended for this tool-calling agent: LangChain drops Gemini's `thought_signature` when replaying assistant tool calls, and Gemini then rejects the follow-up request with HTTP 400. The native `google_genai` provider preserves it.
+- `LLM_API_KEY` (or `OPENAI_API_KEY` as fallback) supplies the key; it is independent of `LANGSMITH_API_KEY` and the Cloudflare voice credentials.
+- Free-tier limits and data-use terms vary by provider and can change; check your provider dashboard before running the full eval suite.
 
 ## Local setup
 
@@ -213,7 +251,7 @@ Run the API:
 uvicorn restaurant_agent.api:app --reload --port 8000
 ```
 
-Endpoints: `GET /health` (database/row/view counts plus `llm_configured`, `telegram_configured`, `langsmith_enabled`, `langsmith_project`), `POST /ask` (returns `answer`, `sql`, `columns`, `rows`, `export_path`, `verification`), `GET /exports/{filename}` (download a generated PDF/Word file from `EXPORT_DIR`), `POST /telegram/webhook`.
+Endpoints: `GET /health` (database/row/view counts plus `llm_configured`, `telegram_configured`, `voice_provider`, `voice_configured`, `langsmith_enabled`, `langsmith_project`), `POST /ask` (returns `answer`, `sql`, `columns`, `rows`, `export_path`, `verification`), `GET /exports/{filename}` (download a generated PDF/Word file from `EXPORT_DIR`), `POST /telegram/webhook`.
 
 Run tests (no API key needed):
 
@@ -235,14 +273,14 @@ python -m restaurant_agent.evals --list
 Local polling (simplest for a demo):
 
 ```bash
-# set TELEGRAM_BOT_TOKEN, LLM_MODEL, OPENAI_API_KEY (optional: same key covers Whisper voice notes)
+# set TELEGRAM_BOT_TOKEN, LLM_MODEL, LLM_API_KEY; for voice notes set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN
 python -m restaurant_agent.telegram_adapter
 ```
 
 Hosted webhook:
 
 1. Deploy the Docker image (or `uvicorn restaurant_agent.api:app`) behind HTTPS.
-2. Set `TELEGRAM_BOT_TOKEN`, `LLM_MODEL`, `LLM_PROVIDER`, `LLM_API_KEY`/`OPENAI_API_KEY`, and optionally `TELEGRAM_WEBHOOK_SECRET`.
+2. Set `TELEGRAM_BOT_TOKEN`, `LLM_MODEL`, `LLM_PROVIDER`, `LLM_API_KEY`/`OPENAI_API_KEY`, optional `LLM_BASE_URL` for OpenAI-compatible providers, voice vars (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`) if using voice notes, and optionally `TELEGRAM_WEBHOOK_SECRET`.
 3. Point Telegram at `https://YOUR_HOST/telegram/webhook`. If using a webhook secret, pass the same value as Telegram's `secret_token` when registering the webhook.
 
 Voice notes are transcribed and answered. PSTN-style phone calls are not implemented; spoken questions are supported via voice notes.
@@ -277,7 +315,7 @@ src/restaurant_agent/
   prompts.py         system prompt (tool rules, metric definitions, answer rules)
   tools.py           LangChain StructuredTools: run_sql, export_last_result
   graph.py           LangGraph tool loop, checkpointer, numeric verifier
-  speech.py          Whisper API / faster-whisper transcription
+  speech.py          Cloudflare Workers AI / OpenAI Whisper / faster-whisper transcription
   exports.py         PDF and Word generation
   telegram_adapter.py Telegram polling handlers
   api.py             FastAPI /ask, /health, /exports/{filename} and Telegram webhook

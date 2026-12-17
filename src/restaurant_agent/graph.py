@@ -81,12 +81,17 @@ def _create_model(settings: Settings):
         return None
     from langchain.chat_models import init_chat_model
 
-    return init_chat_model(
-        model=settings.llm_model,
-        model_provider=settings.llm_provider,
-        api_key=settings.effective_llm_key,
-        temperature=0,
-    )
+    kwargs: dict[str, Any] = {
+        "model": settings.llm_model,
+        "model_provider": settings.llm_provider,
+        "api_key": settings.effective_llm_key,
+        "temperature": 0,
+    }
+    # base_url is an OpenAI-compatible override; native providers (google_genai, groq, ...)
+    # build their own endpoints and ignore/reject an OpenAI-style base URL.
+    if settings.effective_llm_base_url and settings.llm_provider.strip().lower() == "openai":
+        kwargs["base_url"] = settings.effective_llm_base_url
+    return init_chat_model(**kwargs)
 
 
 def _to_decimal(text: Any) -> Decimal | None:
@@ -352,7 +357,9 @@ class RestaurantAgent:
                 "needs_retry": True,
                 "retried": True,
                 "verification": verification,
-                "messages": [SystemMessage(content=feedback)],
+                # Human (not System) so providers that hoist system turns into a system
+                # instruction (e.g. Gemini) still receive a conversation ending in a user turn.
+                "messages": [HumanMessage(content=feedback)],
             }
 
         fallback_used = bool(verification["unverified_amounts"])

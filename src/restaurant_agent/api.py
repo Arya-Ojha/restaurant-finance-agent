@@ -81,6 +81,8 @@ def create_app(
                 "ok": False,
                 "database_ready": False,
                 "llm_configured": settings.llm_configured,
+                "voice_provider": settings.effective_stt_provider,
+                "voice_configured": settings.stt_configured,
                 **langsmith_status(),
             }
         try:
@@ -95,6 +97,8 @@ def create_app(
                 "views": int(views),
                 "llm_configured": settings.llm_configured,
                 "telegram_configured": bool(settings.telegram_bot_token),
+                "voice_provider": settings.effective_stt_provider,
+                "voice_configured": settings.stt_configured,
                 **langsmith_status(),
             }
         except Exception as exc:

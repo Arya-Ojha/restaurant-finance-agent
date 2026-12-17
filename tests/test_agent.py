@@ -464,7 +464,7 @@ def test_agent_retries_on_unverified_amount(sql, settings):
     )
 
     def corrected(messages: list[Any]) -> AIMessage:
-        feedback = [m for m in messages if isinstance(m, SystemMessage) and "do not match" in str(m.content)]
+        feedback = [m for m in messages if isinstance(m, HumanMessage) and "do not match" in str(m.content)]
         assert feedback, "finalize should send correction feedback before the retry"
         assert "99,99,999.00" in feedback[-1].content
         return AIMessage(
@@ -664,6 +664,8 @@ def test_api_health_and_ask(sql, settings):
         langsmith_tracing=True,
         langsmith_api_key="lsv2-test-key",
         langsmith_project="restaurant-agent-test",
+        cloudflare_account_id="acc-test",
+        cloudflare_api_token="cf-test-token",
     )
     query = (
         "SELECT outlet_name, net_sales FROM sales_monthly_outlet "
@@ -685,6 +687,8 @@ def test_api_health_and_ask(sql, settings):
         assert health["langsmith_enabled"] is True
         assert health["langsmith_project"] == "restaurant-agent-test"
         assert health["llm_configured"] is True
+        assert health["voice_provider"] == "cloudflare"
+        assert health["voice_configured"] is True
 
         response = client.post("/ask", json={"chat_id": "pytest-api", "text": "Which outlet did best last month?"})
         assert response.status_code == 200
@@ -1089,6 +1093,194 @@ def test_eval_integrity_and_payloads(sql):
     )
     result = asyncio.run(run_case(agent, case, "eval-test-integrity"))
     assert result.passed, [check for check in result.checks if not check["passed"]]
+
+
+def test_llm_base_url_settings_and_model_factory(tmp_path, monkeypatch):
+    from langchain_openai import ChatOpenAI
+
+    from restaurant_agent.config import get_settings
+    from restaurant_agent.graph import _create_model
+
+    (tmp_path / "book.xlsx").write_bytes(b"")
+    monkeypatch.setenv("LLM_MODEL", "gemini-3.8-flash")
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("LLM_API_KEY", "sk-test")
+    monkeypatch.setenv("LLM_BASE_URL", "  https://generativelanguage.googleapis.com/v1beta/openai/  ")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    settings = get_settings(root=tmp_path)
+    assert settings.effective_llm_base_url == "https://generativelanguage.googleapis.com/v1beta/openai/"
+    model = _create_model(settings)
+    assert isinstance(model, ChatOpenAI)
+    assert model.openai_api_base == "https://generativelanguage.googleapis.com/v1beta/openai/"
+    assert model.model_name == "gemini-3.8-flash"
+
+    monkeypatch.delenv("LLM_BASE_URL")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("LLM_MODEL", "openai/gpt-oss-120b")
+    groq = get_settings(root=tmp_path)
+    assert groq.effective_llm_base_url == "https://api.groq.com/openai/v1"
+    assert _create_model(groq).openai_api_base == "https://api.groq.com/openai/v1"
+
+    monkeypatch.delenv("OPENAI_BASE_URL")
+    monkeypatch.setenv("LLM_BASE_URL", "   ")
+    plain = get_settings(root=tmp_path)
+    assert plain.effective_llm_base_url is None
+    assert isinstance(_create_model(plain), ChatOpenAI)
+
+    # Native providers ignore an OpenAI-style base URL (Gemini's OpenAI-compat layer drops
+    # thought_signature on tool follow-ups, so the native google_genai provider is used).
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    from langchain_groq import ChatGroq
+
+    monkeypatch.setenv("LLM_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("LLM_PROVIDER", "google_genai")
+    monkeypatch.setenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
+    native_gemini = _create_model(get_settings(root=tmp_path))
+    assert isinstance(native_gemini, ChatGoogleGenerativeAI)
+    http_options = native_gemini.client._api_client._http_options
+    assert http_options.base_url != "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("LLM_MODEL", "openai/gpt-oss-120b")
+    assert isinstance(_create_model(get_settings(root=tmp_path)), ChatGroq)
+
+
+def test_stt_provider_resolution(settings):
+    from dataclasses import replace
+
+    assert settings.effective_stt_provider == "local"
+    assert settings.stt_configured is False  # faster-whisper is optional and not installed in tests
+
+    openai_only = replace(settings, openai_api_key="sk-test")
+    assert openai_only.effective_stt_provider == "openai"
+    assert openai_only.stt_configured is True
+
+    both = replace(openai_only, cloudflare_account_id="acc", cloudflare_api_token="cf-token")
+    assert both.effective_stt_provider == "cloudflare"
+    assert both.stt_configured is True
+
+    forced_openai = replace(both, stt_provider="OpenAI")
+    assert forced_openai.effective_stt_provider == "openai"
+
+    forced_cloudflare_missing = replace(settings, stt_provider="cloudflare")
+    assert forced_cloudflare_missing.effective_stt_provider == "cloudflare"
+    assert forced_cloudflare_missing.stt_configured is False
+
+
+def test_stt_settings_from_env(tmp_path, monkeypatch):
+    from restaurant_agent.config import DEFAULT_CLOUDFLARE_STT_MODEL, get_settings
+
+    (tmp_path / "book.xlsx").write_bytes(b"")
+    monkeypatch.setenv("STT_PROVIDER", "cloudflare")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acc-env")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-env-token")
+    monkeypatch.delenv("CLOUDFLARE_STT_MODEL", raising=False)
+    settings = get_settings(root=tmp_path)
+    assert settings.stt_provider == "cloudflare"
+    assert settings.cloudflare_account_id == "acc-env"
+    assert settings.cloudflare_api_token == "cf-env-token"
+    assert settings.cloudflare_stt_model == DEFAULT_CLOUDFLARE_STT_MODEL
+    assert settings.effective_stt_provider == "cloudflare"
+    assert settings.stt_configured is True
+
+    monkeypatch.setenv("CLOUDFLARE_STT_MODEL", "@cf/custom/whisper")
+    custom = get_settings(root=tmp_path)
+    assert custom.cloudflare_stt_model == "@cf/custom/whisper"
+
+
+def test_cloudflare_transcription_request(monkeypatch, tmp_path, settings):
+    from dataclasses import replace
+
+    from restaurant_agent.speech import transcribe_audio
+
+    audio = tmp_path / "voice.ogg"
+    audio.write_bytes(b"OggS fake voice note")
+    calls: list[dict[str, Any]] = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"result": {"text": "  Which outlet did best last month?  "}, "success": True, "errors": []}
+
+    def fake_post(url, *, headers, content, timeout):
+        calls.append(
+            {
+                "url": url,
+                "headers": headers,
+                "body": content,
+                "timeout": timeout,
+            }
+        )
+        return FakeResponse()
+
+    monkeypatch.setattr("restaurant_agent.speech.httpx.post", fake_post)
+    cf_settings = replace(
+        settings,
+        stt_provider="auto",
+        cloudflare_account_id="acc123",
+        cloudflare_api_token="cf-secret-token",
+    )
+    transcript = transcribe_audio(audio, cf_settings)
+    assert transcript == "Which outlet did best last month?"
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["url"] == (
+        "https://api.cloudflare.com/client/v4/accounts/acc123/ai/run/"
+        "@cf/openai/whisper-large-v3-turbo"
+    )
+    assert call["headers"] == {
+        "Authorization": "Bearer cf-secret-token",
+        "Content-Type": "audio/ogg",
+    }
+    assert call["body"] == b"OggS fake voice note"
+    assert call["timeout"] == 60.0
+
+
+def test_cloudflare_transcription_errors(monkeypatch, tmp_path, settings):
+    from dataclasses import replace
+
+    from restaurant_agent.speech import transcribe_audio
+
+    audio = tmp_path / "voice.ogg"
+    audio.write_bytes(b"OggS fake voice note")
+    cf_settings = replace(
+        settings,
+        stt_provider="cloudflare",
+        cloudflare_account_id="acc123",
+        cloudflare_api_token="cf-secret-token",
+    )
+
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict[str, Any], text: str = ""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    def respond_http_error(*args, **kwargs):
+        return FakeResponse(
+            429,
+            {"success": False, "errors": [{"code": 3040, "message": "Daily free allocation exhausted"}]},
+        )
+
+    monkeypatch.setattr("restaurant_agent.speech.httpx.post", respond_http_error)
+    with pytest.raises(RuntimeError, match="HTTP 429.*Daily free allocation exhausted") as excinfo:
+        transcribe_audio(audio, cf_settings)
+    assert "cf-secret-token" not in str(excinfo.value)
+
+    def respond_success_false(*args, **kwargs):
+        return FakeResponse(200, {"success": False, "errors": [{"message": "Invalid audio file"}]})
+
+    monkeypatch.setattr("restaurant_agent.speech.httpx.post", respond_success_false)
+    with pytest.raises(RuntimeError, match="Cloudflare transcription failed: Invalid audio file"):
+        transcribe_audio(audio, cf_settings)
+
+    missing_creds = replace(settings, stt_provider="cloudflare")
+    with pytest.raises(RuntimeError, match="CLOUDFLARE_ACCOUNT_ID"):
+        transcribe_audio(audio, missing_creds)
 
 
 def test_exports(tmp_path):
