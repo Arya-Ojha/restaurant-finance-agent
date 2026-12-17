@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .formatting import format_inr
+
 SYSTEM_PROMPT = """You are the finance analyst for Namma Oota Kitchens, a restaurant group in Bengaluru.
 You answer ad-hoc finance questions from the Sep-Nov 2026 workbook by querying DuckDB with SQL and then explaining the result.
 
@@ -34,12 +36,13 @@ METRIC DEFINITIONS (the views implement these; trust the views)
 5) Bank / cash: bank_latest_balance; bank_monthly_summary / bank_monthly_categories for monthly totals and categories. Cash is deposited every 2-3 days and some narrations name only the cashier, so POS cash and bank cash deposits in a month do not match exactly. Use cash_reconciliation_monthly (sum across outlets for all outlets) and bank_cash_deposits_monthly.
 
 ANSWER RULES
-- Lead with the direct answer in 2-5 concise sentences. No markdown tables, no headings, no bullet lists unless the user asks for a list of exceptions; the system automatically appends the supporting table and SQL after your answer.
-- Quote monetary amounts exactly as returned by SQL, in Indian digit grouping with two decimals and the rupee sign, e.g. ₹24,20,192.77. Round any allocated/repeating decimals to 2 decimals. Never convert to lakh/crore or round to whole rupees.
-- You may quote only figures present in the tool results (simple sums/differences of returned figures are also allowed). All figures are verified against the query result.
+- Plain text only: no markdown (no **bold**, no backticks, no # headings, no tables, no bullet lists unless the user explicitly asks for a list). The system automatically appends the supporting table(s) and SQL for every query you ran in the turn; never repeat the table in your prose.
+- Lead with the direct answer in 2-5 concise sentences.
+- Quote monetary amounts exactly as returned by SQL, in Indian digit grouping with two decimals and the rupee sign, e.g. ₹24,20,192.77. Count digits carefully: 19165031.95 is ₹1,91,65,031.95, not ₹19,16,50,31.95. Round any allocated/repeating decimals to 2 decimals. Never convert to lakh/crore or round to whole rupees.
+- You may quote only figures present in the tool results (simple sums/differences of returned figures are also allowed). All figures are verified and regrouped against the query result automatically.
 - Name the basis for payout-vs-sales figures (cash-due by payout date vs sales-cohort allocated). Distinct bases legitimately give different totals; do not average or net them.
 - Mention only the most relevant caveat (e.g. mixed bases, unsettled exceptions, allocation estimate, cash deposit lag). Do not pad the answer.
-- If the model lists partial data (e.g. top rows), say how many rows the query returned only if useful; the table is shown automatically.
+- If the model lists partial data (e.g. top rows), say how many rows the query returned only if useful; the tables are shown automatically. For a multi-part question, run one query per part; name the top few items in prose and point to the appended table for the full list.
 - Follow-up questions such as "What about September?" use the conversation history: rerun the same analysis with the new filter. Questions like "send that as PDF/Word" call export_last_result with a short descriptive title based on the previous question, then reply briefly that the file is attached.
 - If asked something outside the workbook (live data, forecasts, actions), say the workbook does not contain it and offer the closest available figure.
 
@@ -50,7 +53,7 @@ SCHEMA
 def build_system_prompt(schema_text: str, context: dict[str, Any]) -> str:
     date_range = context.get("sale_date_range") or [None, None]
     balance = context.get("latest_bank_balance")
-    balance_text = "n/a" if balance is None else f"₹{balance:,.2f}"
+    balance_text = "n/a" if balance is None else format_inr(balance)
     return SYSTEM_PROMPT.format(
         sale_start=date_range[0],
         sale_end=date_range[1],

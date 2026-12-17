@@ -46,8 +46,12 @@ def build_langchain_tools(sql: ReadOnlySQL, export_dir: Path) -> list[Structured
         state: Annotated[dict[str, Any], InjectedState] = None,
     ) -> str:
         state = state or {}
-        last_result = state.get("last_result")
-        if not last_result:
+        last_results = [item for item in (state.get("last_results") or []) if item]
+        if not last_results:
+            last_result = state.get("last_result")
+            if last_result:
+                last_results = [last_result]
+        if not last_results:
             return json.dumps(
                 {
                     "ok": False,
@@ -55,11 +59,15 @@ def build_langchain_tools(sql: ReadOnlySQL, export_dir: Path) -> list[Structured
                 },
                 ensure_ascii=False,
             )
+        latest = last_results[-1]
         report = {
-            "title": title or last_result.get("question") or "Finance query result",
+            "title": title or latest.get("question") or "Finance query result",
             "summary": state.get("last_narrative") or "",
-            "table": last_result.get("rows") or [],
-            "sql": last_result.get("sql") or "",
+            # Export every table from the last data answer, not just the final query.
+            "tables": [
+                {"table": item.get("rows") or [], "sql": item.get("sql") or ""}
+                for item in last_results
+            ],
             "sources": [SOURCE_NOTE],
         }
         try:

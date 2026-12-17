@@ -379,8 +379,10 @@ def test_agent_tool_loop_followup_and_pdf_export(settings, sql):
     assert len(first["rows"]) == 8
     assert first["verification"]["unverified_amounts"] == []
     assert first["verification"]["checked_amounts"] >= 5
-    assert "Supporting data (8 row(s)):" in first["answer"]
-    assert "SQL:" in first["answer"]
+    # Both queries from the turn are shown as supporting data, in order.
+    assert "Supporting data 1 of 2 (1 row(s)):" in first["answer"]
+    assert "Supporting data 2 of 2 (8 row(s)):" in first["answer"]
+    assert "SQL 1:" in first["answer"] and "SQL 2:" in first["answer"]
     assert first["export_path"] is None
 
     second = asyncio.run(agent.ask(chat_id, "What about September?"))
@@ -416,6 +418,38 @@ def test_agent_tool_loop_followup_and_pdf_export(settings, sql):
     word_text = "\n".join(p.text for p in Document(str(word_path)).paragraphs)
     assert "The sales-cohort shortfall was" in word_text
     assert "Sent the September payout-vs-sales comparison as a PDF." not in word_text
+
+
+def test_agent_exports_all_tables_from_multi_query_turn(sql, settings):
+    model = ScriptedChatModel(
+        script=[
+            tool_calls(
+                ("run_sql", {"query": ZOMATO_SUMMARY_SQL}),
+                ("run_sql", {"query": ZOMATO_OUTLETS_SQL}),
+            ),
+            zomato_narrative,
+            tool_calls(("export_last_result", {"export_format": "word", "title": "Zomato October payout gap"})),
+            AIMessage(content="Sent the complete Zomato October analysis as a Word document."),
+        ]
+    )
+    agent = build_agent(settings, sql, model=model, use_sqlite_checkpointer=False)
+    chat_id = "pytest-multi-export"
+    first = asyncio.run(agent.ask(chat_id, "Compare Zomato payouts to sales for each outlet in October. Which gap is biggest?"))
+    assert "Supporting data 1 of 2" in first["answer"] and "Supporting data 2 of 2" in first["answer"]
+
+    second = asyncio.run(agent.ask(chat_id, "Send that as Word"))
+    word_path = Path(second["export_path"])
+    assert word_path.exists() and word_path.suffix == ".docx"
+    from docx import Document
+
+    document = Document(str(word_path))
+    paragraphs = "\n".join(p.text for p in document.paragraphs)
+    assert "SQL query 1" in paragraphs and "SQL query 2" in paragraphs
+    assert "Table 1 of 2" in paragraphs and "Table 2 of 2" in paragraphs
+    assert len(document.tables) == 2
+    assert len(document.tables[1].rows) == 9  # header + 8 outlets
+    second_table_values = [cell.text for row in document.tables[1].rows for cell in row.cells]
+    assert "Whitefield" in second_table_values
 
 
 def test_agent_retries_on_unverified_amount(sql, settings):
@@ -469,6 +503,28 @@ def test_agent_falls_back_to_query_table_on_persistent_mismatch(sql, settings):
     assert "₹11,11,111.00" not in result["answer"]
     assert "₹24,01,319.00" in result["answer"]
     assert "Koramangala" in result["answer"]
+
+
+def test_agent_normalises_indian_digit_grouping_and_strips_markdown(sql, settings):
+    query = "SELECT balance FROM bank_latest_balance"
+    model = ScriptedChatModel(
+        script=[
+            tool_calls(("run_sql", {"query": query})),
+            AIMessage(content="The latest bank balance is **₹19,16,50,31.95**, as of 30 Nov 2026."),
+        ]
+    )
+    agent = build_agent(settings, sql, model=model, use_sqlite_checkpointer=False)
+    result = asyncio.run(agent.ask("pytest-grouping", "What is our bank balance?"))
+    # The numeric value is correct, so no retry is triggered; only the formatting is fixed.
+    assert len(model.seen) == 2
+    assert "₹1,91,65,031.95" in result["answer"]
+    assert "₹19,16,50,31.95" not in result["answer"]
+    assert "**" not in result["answer"]
+    assert result["verification"]["unverified_amounts"] == []
+    assert result["verification"]["normalized_amounts"] == [
+        {"from": "₹19,16,50,31.95", "to": "₹1,91,65,031.95"}
+    ]
+    assert "Supporting data (1 row(s)):" in result["answer"]
 
 
 def test_agent_without_llm_key_explains_configuration(sql, settings):

@@ -32,6 +32,7 @@ class AgentState(TypedDict, total=False):
     user_text: str
     messages: Annotated[list[Any], add_messages]
     last_result: dict[str, Any] | None
+    last_results: list[dict[str, Any]]
     last_narrative: str
     export_path: str | None
     answer_text: str
@@ -117,14 +118,8 @@ def _numbers_in_rows(rows: list[dict[str, Any]]) -> set[Decimal]:
     return values
 
 
-def verify_amounts(narrative: str, turn_results: list[dict[str, Any]], user_text: str = "") -> dict[str, Any]:
-    """Check every ₹/Rs amount in the drafted answer against SQL tool output."""
-    quoted: list[Decimal] = []
-    for match in MONEY_RE.finditer(narrative or ""):
-        raw = match.group(1) or match.group(2)
-        number = _to_decimal(raw)
-        if number is not None:
-            quoted.append(number)
+def _allowed_amounts(turn_results: list[dict[str, Any]], user_text: str = "") -> set[Decimal]:
+    """Figures the model may quote: SQL result values, numbers in the question, and pairwise sums/diffs."""
     base: set[Decimal] = set()
     for item in turn_results:
         result = item.get("result") or {}
@@ -140,30 +135,82 @@ def verify_amounts(narrative: str, turn_results: list[dict[str, Any]], user_text
             for second in numbers[index:]:
                 allowed.add(abs(first - second))
                 allowed.add(abs(first + second))
+    return allowed
+
+
+def _is_allowed(amount: Decimal, allowed: set[Decimal]) -> bool:
+    target = abs(amount)
+    return any(abs(target - candidate) <= TOLERANCE for candidate in allowed)
+
+
+def verify_amounts(narrative: str, turn_results: list[dict[str, Any]], user_text: str = "") -> dict[str, Any]:
+    """Check every ₹/Rs amount in the drafted answer against SQL tool output."""
+    quoted: list[Decimal] = []
+    for match in MONEY_RE.finditer(narrative or ""):
+        raw = match.group(1) or match.group(2)
+        number = _to_decimal(raw)
+        if number is not None:
+            quoted.append(number)
+    allowed = _allowed_amounts(turn_results, user_text)
     unverified: list[str] = []
     for amount in quoted:
-        target = abs(amount)
-        if not any(abs(target - candidate) <= TOLERANCE for candidate in allowed):
+        if not _is_allowed(amount, allowed):
             formatted = format_inr(amount)
             if formatted not in unverified:
                 unverified.append(formatted)
     return {"checked_amounts": len(quoted), "unverified_amounts": unverified}
 
 
-def _render_answer(narrative: str, turn_result: dict[str, Any] | None) -> str:
+def normalise_amounts(
+    narrative: str, turn_results: list[dict[str, Any]], user_text: str = ""
+) -> tuple[str, list[dict[str, str]]]:
+    """Rewrite verified rupee amounts into canonical Indian digit grouping (e.g. ₹1,91,65,031.95).
+
+    Models occasionally mis-group large figures (₹19,16,50,31.95) even when the numeric value is
+    right; rewriting from the parsed value makes the displayed digits deterministic.
+    """
+    allowed = _allowed_amounts(turn_results, user_text)
+    changes: list[dict[str, str]] = []
+
+    def replace(match: re.Match[str]) -> str:
+        raw = match.group(1) or match.group(2)
+        number = _to_decimal(raw)
+        if number is None or not _is_allowed(number, allowed):
+            return match.group(0)
+        canonical = format_inr(number)
+        if canonical != match.group(0) and len(changes) < 20:
+            changes.append({"from": match.group(0), "to": canonical})
+        return canonical
+
+    return MONEY_RE.sub(replace, narrative or ""), changes
+
+
+def _clean_narrative(text: str) -> str:
+    """Remove lightweight markdown emphasis so Telegram plain-text replies stay clean."""
+    return text.replace("**", "").replace("__", "").replace("`", "")
+
+
+def _render_answer(narrative: str, turn_results: list[dict[str, Any]] | None) -> str:
     parts = [narrative.strip()]
-    if turn_result:
+    results = list(turn_results or [])
+    total = len(results)
+    for index, turn_result in enumerate(results, start=1):
         result = turn_result.get("result") or {}
         rows = result.get("rows") or []
-        parts.append("")
         suffix = ", truncated" if result.get("truncated") else ""
-        parts.append(f"Supporting data ({result.get('row_count', len(rows))} row(s){suffix}):")
+        count = result.get("row_count", len(rows))
+        parts.append("")
+        if total == 1:
+            parts.append(f"Supporting data ({count} row(s){suffix}):")
+        else:
+            parts.append(f"Supporting data {index} of {total} ({count} row(s){suffix}):")
         if rows:
             parts.append(render_table(rows, limit=30))
         else:
             parts.append("No rows returned.")
         parts.append("")
-        parts.append(f"SQL: {str(turn_result.get('sql') or '').strip()}")
+        label = "SQL:" if total == 1 else f"SQL {index}:"
+        parts.append(f"{label} {str(turn_result.get('sql') or '').strip()}")
     return "\n".join(parts).strip()
 
 
@@ -240,6 +287,15 @@ class RestaurantAgent:
                     export_state = dict(state)
                     if updates.get("last_result"):
                         export_state["last_result"] = updates["last_result"]
+                    if turn_results:
+                        export_state["last_results"] = [
+                            {
+                                "question": state.get("user_text") or "",
+                                "sql": item.get("sql") or "",
+                                **(item.get("result") or {}),
+                            }
+                            for item in turn_results
+                        ]
                     invoke_args["state"] = export_state
                 try:
                     raw_output = tool.invoke(invoke_args)
@@ -274,11 +330,13 @@ class RestaurantAgent:
     def _finalize_node(self, state: AgentState) -> dict[str, Any]:
         messages = state.get("messages") or []
         last = messages[-1] if messages else None
-        narrative = _message_text(getattr(last, "content", "")) or (
-            "I could not produce an answer for that question. Please try rephrasing it."
+        narrative = _clean_narrative(
+            _message_text(getattr(last, "content", ""))
+            or "I could not produce an answer for that question. Please try rephrasing it."
         )
         turn_results = state.get("turn_results") or []
-        verification = verify_amounts(narrative, turn_results, state.get("user_text") or "")
+        user_text = state.get("user_text") or ""
+        verification = verify_amounts(narrative, turn_results, user_text)
 
         if verification["unverified_amounts"] and not state.get("retried"):
             bad = ", ".join(verification["unverified_amounts"][:8])
@@ -286,7 +344,8 @@ class RestaurantAgent:
                 f"Your draft answer quoted amounts that do not match the SQL tool results: {bad}. "
                 "Rewrite the answer using only figures returned by run_sql (run another query if you need a "
                 "different calculation). Format rupees with Indian digit grouping and two decimals, e.g. "
-                "₹24,20,192.77; do not use lakh/crore, do not round to whole rupees, and do not include tables."
+                "₹24,20,192.77 (19165031.95 is ₹1,91,65,031.95); do not use lakh/crore, do not round to whole "
+                "rupees, do not use markdown formatting, and do not include tables."
             )
             return {
                 "needs_retry": True,
@@ -296,21 +355,34 @@ class RestaurantAgent:
             }
 
         fallback_used = bool(verification["unverified_amounts"])
+        normalized: list[dict[str, str]] = []
         if fallback_used:
             narrative = (
                 "I could not verify every amount in the drafted wording against the database, so here are "
                 "the exact figures returned by the query:"
             )
+        else:
+            narrative, normalized = normalise_amounts(narrative, turn_results, user_text)
         verification["fallback_used"] = fallback_used
-        current = turn_results[-1] if turn_results else None
-        return {
-            "answer_text": _render_answer(narrative, current),
-            # An export-only turn must not overwrite the narrative of the last data answer,
+        verification["normalized_amounts"] = normalized
+        updates: dict[str, Any] = {
+            "answer_text": _render_answer(narrative, turn_results),
+            # An export-only turn must not overwrite the narrative or tables of the last data answer,
             # otherwise a later export would use "Sent the ... as a PDF" as its summary.
             "last_narrative": narrative if turn_results else (state.get("last_narrative") or narrative),
             "needs_retry": False,
             "verification": verification,
         }
+        if turn_results:
+            updates["last_results"] = [
+                {
+                    "question": user_text,
+                    "sql": item.get("sql") or "",
+                    **(item.get("result") or {}),
+                }
+                for item in turn_results
+            ]
+        return updates
 
     # ---- graph wiring ------------------------------------------------
     def _route_after_agent(self, state: AgentState) -> str:

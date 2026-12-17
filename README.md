@@ -71,11 +71,12 @@ In `src/restaurant_agent/graph.py`, after the model drafts an answer, every `₹
 
 - If any amount does not match, the model gets one correction round with the mismatched figures listed.
 - If the amount still does not match, the answer falls back to a deterministic "exact figures returned by the query" message plus the full supporting table.
-- The final chat answer always includes the supporting data table and the SQL that produced it.
+- Verified amounts are also rewritten into canonical Indian digit grouping (e.g. a mis-grouped `₹19,16,50,31.95` becomes `₹1,91,65,031.95`), and lightweight markdown emphasis is stripped for plain-text Telegram replies.
+- The final chat answer always includes the supporting data table(s) and SQL for every query run in the turn; PDF/Word exports include every table from the last data answer.
 
 ### Golden values covered by tests
 
-Run `pytest -q` (15 tests).
+Run `pytest -q` (17 tests).
 
 - Best outlet, Nov 2026 by net sales: **Koramangala — ₹24,01,319**; runner-up **Indiranagar — ₹23,48,949**
 - Zomato Oct 2026 cash-due view: expected **₹24,20,192.77**, received **₹23,00,066.65**, shortfall **₹1,20,126.12**; bank deposits **₹23,00,066.65**; 40 settlements; biggest cash-due gap **Whitefield ₹64,964.27**
@@ -135,7 +136,7 @@ Raw tables remain queryable for questions not covered by views (`daily_sales`, `
 ## How AI is used
 
 - **LangGraph** owns the loop: `agent → tools → agent → finalize` with a conditional retry edge from `finalize → agent` for unverified amounts. Checkpointed state per chat gives follow-up memory ("What about September?", "Send that as a PDF").
-- **LangChain** provides the chat model (`init_chat_model`, e.g. `LLM_MODEL=gpt-4o-mini`, `LLM_PROVIDER=openai`, `OPENAI_API_KEY` or `LLM_API_KEY`) and `StructuredTool` definitions for `run_sql` and `export_last_result`, bound with `model.bind_tools(...)`. Non-OpenAI providers also need their LangChain integration package installed (for example `langchain-anthropic`).
+- **LangChain** provides the chat model (`init_chat_model`, e.g. `LLM_MODEL=gpt-4o-mini`, `LLM_PROVIDER=openai`, `OPENAI_API_KEY` or `LLM_API_KEY`; OpenRouter is also wired via `LLM_PROVIDER=openrouter` and `langchain-openrouter`) and `StructuredTool` definitions for `run_sql` and `export_last_result`, bound with `model.bind_tools(...)`. Other providers need their own LangChain integration package installed (for example `langchain-anthropic`).
 - The LLM decides which views to query, writes SQL, and explains results. It does not do the metric arithmetic; numbers are verified against tool output and rendered into the supporting table by deterministic code.
 - **An LLM key is required** for the agent to answer questions. Without it, `/health` still reports the database as ready and `/ask` returns a configuration message. Tests use a scripted fake chat model, so they run offline.
 - Voice notes need `OPENAI_API_KEY` (Whisper API) or the optional local `faster-whisper` package.
