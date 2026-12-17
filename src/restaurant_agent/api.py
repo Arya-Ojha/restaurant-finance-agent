@@ -63,11 +63,22 @@ def create_app(
     app.state.sql = sql
     app.state._owned_conn = None
 
+    def langsmith_status() -> dict[str, Any]:
+        return {
+            "langsmith_enabled": settings.langsmith_enabled,
+            "langsmith_project": settings.langsmith_project if settings.langsmith_enabled else None,
+        }
+
     @app.get("/health")
     async def health() -> dict[str, Any]:
         sql_runner = getattr(app.state, "sql", None)
         if sql_runner is None:
-            return {"ok": False, "database_ready": False, "llm_configured": settings.llm_configured}
+            return {
+                "ok": False,
+                "database_ready": False,
+                "llm_configured": settings.llm_configured,
+                **langsmith_status(),
+            }
         try:
             rows = sql_runner.conn.execute("SELECT COUNT(*) FROM daily_sales").fetchone()[0]
             views = sql_runner.conn.execute(
@@ -80,6 +91,7 @@ def create_app(
                 "views": int(views),
                 "llm_configured": settings.llm_configured,
                 "telegram_configured": bool(settings.telegram_bot_token),
+                **langsmith_status(),
             }
         except Exception as exc:
             return {
@@ -87,6 +99,7 @@ def create_app(
                 "database_ready": False,
                 "error": str(exc),
                 "llm_configured": settings.llm_configured,
+                **langsmith_status(),
             }
 
     @app.post("/ask", response_model=AskResponse)

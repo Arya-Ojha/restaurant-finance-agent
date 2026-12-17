@@ -12,7 +12,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
-from .config import Settings
+from .config import Settings, configure_tracing
 from .formatting import format_inr, render_table
 from .prompts import build_system_prompt
 from .sql import ReadOnlySQL
@@ -226,6 +226,7 @@ class RestaurantAgent:
         use_sqlite_checkpointer: bool = True,
     ):
         self.settings = settings
+        self.tracing_enabled = configure_tracing(settings)
         self.sql = sql
         self.langchain_tools = build_langchain_tools(sql, settings.export_dir)
         self.tool_map = {tool.name: tool for tool in self.langchain_tools}

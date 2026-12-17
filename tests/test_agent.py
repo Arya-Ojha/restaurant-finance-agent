@@ -578,6 +578,125 @@ def test_dotenv_loading_does_not_override_env(tmp_path, monkeypatch):
     assert settings.llm_configured is True
 
 
+def test_langsmith_settings_and_env_export(tmp_path, monkeypatch):
+    import os
+
+    from restaurant_agent.config import configure_tracing, get_settings
+
+    for var in (
+        "LANGSMITH_TRACING",
+        "LANGSMITH_TRACING_V2",
+        "LANGSMITH_API_KEY",
+        "LANGSMITH_PROJECT",
+        "LANGSMITH_ENDPOINT",
+        "LANGCHAIN_TRACING_V2",
+        "LANGCHAIN_TRACING",
+        "LANGCHAIN_API_KEY",
+        "LANGCHAIN_PROJECT",
+        "LANGCHAIN_ENDPOINT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    (tmp_path / "book.xlsx").write_bytes(b"")
+    (tmp_path / ".env").write_text(
+        "LLM_MODEL=test-model\nLLM_API_KEY=sk-test\n"
+        "LANGSMITH_TRACING=true\nLANGSMITH_API_KEY=lsv2-test-key\n"
+        "LANGSMITH_PROJECT=restaurant-agent-test\nLANGSMITH_ENDPOINT=https://eu.api.smith.langchain.com\n",
+        encoding="utf-8",
+    )
+    settings = get_settings(root=tmp_path)
+    assert settings.langsmith_tracing is True
+    assert settings.langsmith_enabled is True
+    assert settings.langsmith_project == "restaurant-agent-test"
+    assert configure_tracing(settings) is True
+    assert os.environ["LANGSMITH_TRACING"] == "true"
+    assert os.environ["LANGSMITH_API_KEY"] == "lsv2-test-key"
+    assert os.environ["LANGSMITH_PROJECT"] == "restaurant-agent-test"
+    assert os.environ["LANGSMITH_ENDPOINT"] == "https://eu.api.smith.langchain.com"
+
+    # A key without tracing enabled (or tracing without a key) stays disabled.
+    (tmp_path / ".env").write_text(
+        "LLM_MODEL=test-model\nLLM_API_KEY=sk-test\nLANGSMITH_TRACING=true\n", encoding="utf-8"
+    )
+    os.environ.pop("LANGSMITH_TRACING", None)
+    os.environ.pop("LANGSMITH_API_KEY", None)
+    os.environ.pop("LANGSMITH_PROJECT", None)
+    os.environ.pop("LANGSMITH_ENDPOINT", None)
+    no_key = get_settings(root=tmp_path)
+    assert no_key.langsmith_tracing is True
+    assert no_key.langsmith_enabled is False
+    assert configure_tracing(no_key) is False
+    assert os.environ["LANGSMITH_TRACING"] == "false"
+
+
+def test_langsmith_legacy_env_aliases(tmp_path, monkeypatch):
+    from restaurant_agent.config import get_settings
+
+    for var in (
+        "LANGSMITH_TRACING",
+        "LANGSMITH_TRACING_V2",
+        "LANGSMITH_API_KEY",
+        "LANGSMITH_PROJECT",
+        "LANGSMITH_ENDPOINT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    (tmp_path / "book.xlsx").write_bytes(b"")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "true")
+    monkeypatch.setenv("LANGCHAIN_API_KEY", "lsv2-legacy-key")
+    monkeypatch.setenv("LANGCHAIN_PROJECT", "legacy-project")
+    settings = get_settings(root=tmp_path)
+    assert settings.langsmith_tracing is True
+    assert settings.langsmith_enabled is True
+    assert settings.langsmith_api_key == "lsv2-legacy-key"
+    assert settings.langsmith_project == "legacy-project"
+
+
+def test_api_health_and_ask(sql, settings):
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    from restaurant_agent.api import create_app
+
+    api_settings = replace(
+        settings,
+        llm_model="test-model",
+        llm_api_key="sk-test",
+        langsmith_tracing=True,
+        langsmith_api_key="lsv2-test-key",
+        langsmith_project="restaurant-agent-test",
+    )
+    query = (
+        "SELECT outlet_name, net_sales FROM sales_monthly_outlet "
+        "WHERE month_label = 'Nov-2026' ORDER BY net_sales DESC LIMIT 2"
+    )
+    model = ScriptedChatModel(
+        script=[
+            tool_calls(("run_sql", {"query": query})),
+            AIMessage(content="Koramangala led November with net sales of ₹24,01,319.00."),
+        ]
+    )
+    agent = build_agent(settings, sql, model=model, use_sqlite_checkpointer=False)
+    app = create_app(api_settings, agent=agent, sql=sql)
+    with TestClient(app) as client:
+        health = client.get("/health").json()
+        assert health["ok"] is True
+        assert health["database_ready"] is True
+        assert health["views"] == 22
+        assert health["langsmith_enabled"] is True
+        assert health["langsmith_project"] == "restaurant-agent-test"
+        assert health["llm_configured"] is True
+
+        response = client.post("/ask", json={"chat_id": "pytest-api", "text": "Which outlet did best last month?"})
+        assert response.status_code == 200
+        body = response.json()
+        assert "₹24,01,319.00" in body["answer"]
+        assert body["verification"]["unverified_amounts"] == []
+        assert set(body) == {"answer", "sql", "columns", "rows", "export_path", "verification"}
+
+        empty = client.post("/ask", json={"chat_id": "pytest-api", "text": "   "})
+        assert empty.status_code == 422
+
+
 def test_exports(tmp_path):
     report = {
         "title": "Best outlet - Nov 2026",

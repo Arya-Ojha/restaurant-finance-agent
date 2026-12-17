@@ -34,6 +34,10 @@ class Settings:
     telegram_bot_token: str | None = None
     telegram_webhook_secret: str | None = None
     whisper_model: str = "base"
+    langsmith_tracing: bool = False
+    langsmith_api_key: str | None = None
+    langsmith_project: str = "restaurant-finance-agent"
+    langsmith_endpoint: str | None = None
 
     @property
     def llm_configured(self) -> bool:
@@ -42,6 +46,32 @@ class Settings:
     @property
     def effective_llm_key(self) -> str | None:
         return self.llm_api_key or self.openai_api_key
+
+    @property
+    def langsmith_enabled(self) -> bool:
+        return bool(self.langsmith_tracing and self.langsmith_api_key)
+
+
+def _truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def configure_tracing(settings: Settings) -> bool:
+    """Export canonical LANGSMITH_* env vars so LangChain/LangGraph runs are traced.
+
+    LangSmith tracing is opt-in: it is enabled only when tracing is switched on AND an API key
+    is present. When disabled we explicitly set LANGSMITH_TRACING=false so a dangling
+    LANGSMITH_TRACING=true without a key does not cause failed trace uploads.
+    """
+    if settings.langsmith_enabled:
+        os.environ["LANGSMITH_TRACING"] = "true"
+        os.environ["LANGSMITH_API_KEY"] = settings.langsmith_api_key or ""
+        os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
+        if settings.langsmith_endpoint:
+            os.environ["LANGSMITH_ENDPOINT"] = settings.langsmith_endpoint
+        return True
+    os.environ["LANGSMITH_TRACING"] = "false"
+    return False
 
 
 def _load_dotenv(path: Path) -> None:
@@ -77,6 +107,18 @@ def get_settings(root: Path | None = None) -> Settings:
     for path in (duckdb_path.parent, checkpoint_path.parent, export_dir):
         path.mkdir(parents=True, exist_ok=True)
 
+    langsmith_tracing_raw = (
+        os.getenv("LANGSMITH_TRACING")
+        or os.getenv("LANGSMITH_TRACING_V2")
+        or os.getenv("LANGCHAIN_TRACING_V2")
+        or os.getenv("LANGCHAIN_TRACING")
+    )
+    langsmith_api_key = os.getenv("LANGSMITH_API_KEY") or os.getenv("LANGCHAIN_API_KEY") or None
+    langsmith_project = (
+        os.getenv("LANGSMITH_PROJECT") or os.getenv("LANGCHAIN_PROJECT") or "restaurant-finance-agent"
+    )
+    langsmith_endpoint = os.getenv("LANGSMITH_ENDPOINT") or os.getenv("LANGCHAIN_ENDPOINT") or None
+
     return Settings(
         root=root,
         data_path=data_path,
@@ -90,4 +132,8 @@ def get_settings(root: Path | None = None) -> Settings:
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN") or None,
         telegram_webhook_secret=os.getenv("TELEGRAM_WEBHOOK_SECRET") or None,
         whisper_model=os.getenv("WHISPER_MODEL", "base"),
+        langsmith_tracing=_truthy(langsmith_tracing_raw),
+        langsmith_api_key=langsmith_api_key,
+        langsmith_project=langsmith_project,
+        langsmith_endpoint=langsmith_endpoint,
     )

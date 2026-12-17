@@ -34,6 +34,7 @@ Those definitions live in **curated DuckDB views**. The agent has just two LangC
 - **Channels:** Telegram Bot API (`python-telegram-bot`, polling or webhook), FastAPI, CLI
 - **Voice:** OpenAI Whisper API if `OPENAI_API_KEY` is set, otherwise local `faster-whisper`
 - **Exports:** ReportLab (PDF), python-docx (Word)
+- **Observability:** optional LangSmith tracing for LangGraph/LangChain runs (env-driven; off by default)
 - **Tests:** pytest; deterministic SQL tests plus a scripted fake chat model (no API key needed)
 
 ## Demo questions
@@ -76,7 +77,7 @@ In `src/restaurant_agent/graph.py`, after the model drafts an answer, every `₹
 
 ### Golden values covered by tests
 
-Run `pytest -q` (17 tests).
+Run `pytest -q` (20 tests).
 
 - Best outlet, Nov 2026 by net sales: **Koramangala — ₹24,01,319**; runner-up **Indiranagar — ₹23,48,949**
 - Zomato Oct 2026 cash-due view: expected **₹24,20,192.77**, received **₹23,00,066.65**, shortfall **₹1,20,126.12**; bank deposits **₹23,00,066.65**; 40 settlements; biggest cash-due gap **Whitefield ₹64,964.27**
@@ -141,6 +142,23 @@ Raw tables remain queryable for questions not covered by views (`daily_sales`, `
 - **An LLM key is required** for the agent to answer questions. Without it, `/health` still reports the database as ready and `/ask` returns a configuration message. Tests use a scripted fake chat model, so they run offline.
 - Voice notes need `OPENAI_API_KEY` (Whisper API) or the optional local `faster-whisper` package.
 
+## Observability (LangSmith)
+
+Tracing is optional and off by default. `Settings` reads LangSmith configuration from `.env`/environment, and `configure_tracing()` (called when the agent is built) exports canonical `LANGSMITH_*` variables so LangChain/LangGraph automatically trace each run — LLM calls, `run_sql` tool calls with SQL and results, finalize/verification, and retries.
+
+```env
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=lsv2_...
+LANGSMITH_PROJECT=restaurant-finance-agent
+# Optional for EU/self-hosted: LANGSMITH_ENDPOINT=https://eu.api.smith.langchain.com
+```
+
+- Legacy `LANGCHAIN_TRACING_V2`, `LANGCHAIN_API_KEY`, `LANGCHAIN_PROJECT` and `LANGCHAIN_ENDPOINT` aliases are also read.
+- Tracing is enabled only when tracing is truthy **and** `LANGSMITH_API_KEY` is present; otherwise `LANGSMITH_TRACING` is forced to `false` so a dangling flag does not cause failed uploads.
+- `LANGSMITH_API_KEY` is separate from `LLM_API_KEY`/`OPENAI_API_KEY`.
+- `GET /health` reports `langsmith_enabled` and `langsmith_project`.
+- The LangSmith SDK is a dependency of `langchain-core` and is listed explicitly in `requirements.txt`; tests run offline with tracing disabled.
+
 ## Local setup
 
 ```bash
@@ -174,7 +192,7 @@ Run the API:
 uvicorn restaurant_agent.api:app --reload --port 8000
 ```
 
-Endpoints: `GET /health`, `POST /ask` (returns `answer`, `sql`, `columns`, `rows`, `export_path`, `verification`), `POST /telegram/webhook`.
+Endpoints: `GET /health` (database/row/view counts plus `llm_configured`, `telegram_configured`, `langsmith_enabled`, `langsmith_project`), `POST /ask` (returns `answer`, `sql`, `columns`, `rows`, `export_path`, `verification`), `POST /telegram/webhook`.
 
 Run tests (no API key needed):
 
