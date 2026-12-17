@@ -1,0 +1,66 @@
+[project]
+name = "restaurant-agent"
+version = "0.1.0"
+description = "LangGraph finance agent for restaurant chain analytics"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2.7",
+    "langchain-core>=1.0",
+    "langgraph>=1.0",
+    "langgraph-checkpoint-sqlite>=3.0",
+    "langsmith>=0.16",
+    "duckdb>=1.0",
+    "openpyxl>=3.1",
+    "python-telegram-bot>=22",
+    "reportlab>=4.0",
+    "python-docx>=1.1",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "faster-whisper>=1.0",
+]
+# LLM provider integrations (pick one based on LLM_PROVIDER)
+google-genai = ["langchain-google-genai>=4.0"]
+groq = ["langchain-groq>=1.0"]
+openrouter = ["langchain-openrouter>=0.3"]
+openai = ["langchain-openai>=1.0"]
+anthropic = ["langchain-anthropic>=0.2"]
+all-llm = [
+    "langchain-google-genai>=4.0",
+    "langchain-groq>=1.0",
+    "langchain-openrouter>=0.3",
+    "langchain-openai>=1.0",
+    "langchain-anthropic>=0.2",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+dev-dependencies = [
+    "pytest>=8.0",
+    "faster-whisper>=1.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+lint.select = ["E", "F", "I", "W", "UP", "B", "C4", "PTH", "SIM", "T20", "ARG", "ERA", "PD", "PL", "TRY", "NPY", "RSE", "RET", "FLY", "PT"]
+lint.ignore = ["SIM102", "SIM103", "TRY003", "C408"]
+fixable = ["E", "F", "I", "W", "UP", "B", "C4", "PTH", "SIM", "T20", "ARG", "ERA", "PD", "PL", "TRY", "NPY", "RSE", "RET", "FLY", "PT"]
+format.quote-style = "single"
+format.indent-style = "space"

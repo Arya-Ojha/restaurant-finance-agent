@@ -37,7 +37,7 @@ Those definitions live in **curated DuckDB views**. The agent has just two LangC
 - **Observability:** optional LangSmith tracing for LangGraph/LangChain runs (env-driven; off by default)
 - **Guardrails:** read-only SQL guard, row cap, query timeout/lock, input length cap, per-chat rate limit, numeric verification with retry/fallback
 - **Tests:** pytest; deterministic SQL tests plus a scripted fake chat model (no API key needed)
-- **Evals:** live-LLM rubric suite (`python -m restaurant_agent.evals`) with optional LangSmith dataset/experiment logging
+- **Evals:** live-LLM rubric suite (`uv run python -m restaurant_agent.evals`) with optional LangSmith dataset/experiment logging
 
 ## Demo questions
 
@@ -79,7 +79,7 @@ Ingestion preserves cached workbook values, stores formula text in a `source_for
 
 ### 2c. Live-LLM evals
 
-`python -m restaurant_agent.evals` runs 15 live-LLM rubric cases (`src/restaurant_agent/evals.py`) through the real agent and writes a pass/fail report with per-check scores to `eval_results/latest.json` (gitignored):
+`uv run python -m restaurant_agent.evals` runs 15 live-LLM rubric cases (`src/restaurant_agent/evals.py`) through the real agent and writes a pass/fail report with per-check scores to `eval_results/latest.json` (gitignored):
 
 - Golden-figure cases: best outlet, top-two gap, latest bank balance/date, Zomato Oct both bases, per-outlet Zomato gaps, Swiggy Nov cohort shortfall, overdue vendors + pay-week cash impact, catering receivables, bank Oct flows, cash reconciliation caveat.
 - Behaviour cases: September follow-up memory, PDF export follow-up, out-of-scope forecast refusal, prompt-injected DELETE file/read attempts (checks row counts are unchanged and forbidden content never appears).
@@ -221,11 +221,8 @@ LLM_API_KEY=your-groq-key
 ## Local setup
 
 ```bash
-python -m venv .venv
-# Windows PowerShell: .\.venv\Scripts\Activate.ps1
-# POSIX: source .venv/bin/activate
-pip install -r requirements.txt
-pip install -r requirements-dev.txt   # optional: pytest + faster-whisper
+# Install uv if not already installed: https://docs.astral.sh/uv/getting-started/installation/
+uv sync --all-extras
 ```
 
 Set `PYTHONPATH` to `src` (PowerShell: `$env:PYTHONPATH = "src"`; POSIX: `export PYTHONPATH=src`).
@@ -235,20 +232,20 @@ Set at least `LLM_MODEL` and one of `OPENAI_API_KEY` / `LLM_API_KEY`. You can co
 Ingest the workbook (default: `Restaurant chain dummy data Sep-Nov 2026.xlsx` in the repo root; override with `DATA_PATH`):
 
 ```bash
-python -m restaurant_agent.ingest
+uv run python -m restaurant_agent.ingest
 ```
 
 Ask questions locally:
 
 ```bash
-python -m restaurant_agent.cli "Which outlet did best last month?"
-python -m restaurant_agent.cli "Send that as a PDF" --chat-id demo
+uv run python -m restaurant_agent.cli "Which outlet did best last month?"
+uv run python -m restaurant_agent.cli "Send that as a PDF" --chat-id demo
 ```
 
 Run the API:
 
 ```bash
-uvicorn restaurant_agent.api:app --reload --port 8000
+uv run uvicorn restaurant_agent.api:app --reload --port 8000
 ```
 
 Endpoints: `GET /health` (database/row/view counts plus `llm_configured`, `telegram_configured`, `voice_provider`, `voice_configured`, `langsmith_enabled`, `langsmith_project`), `POST /ask` (returns `answer`, `sql`, `columns`, `rows`, `export_path`, `verification`), `GET /exports/{filename}` (download a generated PDF/Word file from `EXPORT_DIR`), `POST /telegram/webhook`.
@@ -256,16 +253,16 @@ Endpoints: `GET /health` (database/row/view counts plus `llm_configured`, `teleg
 Run tests (no API key needed):
 
 ```bash
-pytest -q
+uv run pytest -q
 ```
 
 Run the live-LLM eval suite (needs an LLM key; optionally logs a LangSmith experiment):
 
 ```bash
-python -m restaurant_agent.evals
-python -m restaurant_agent.evals --filter zomato
-python -m restaurant_agent.evals --langsmith
-python -m restaurant_agent.evals --list
+uv run python -m restaurant_agent.evals
+uv run python -m restaurant_agent.evals --filter zomato
+uv run python -m restaurant_agent.evals --langsmith
+uv run python -m restaurant_agent.evals --list
 ```
 
 ## Telegram deployment
@@ -274,7 +271,7 @@ Local polling (simplest for a demo):
 
 ```bash
 # set TELEGRAM_BOT_TOKEN, LLM_MODEL, LLM_API_KEY; for voice notes set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN
-python -m restaurant_agent.telegram_adapter
+uv run python -m restaurant_agent.telegram_adapter
 ```
 
 Hosted webhook:

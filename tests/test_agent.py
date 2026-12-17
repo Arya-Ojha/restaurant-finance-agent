@@ -1149,7 +1149,8 @@ def test_stt_provider_resolution(settings):
     from dataclasses import replace
 
     assert settings.effective_stt_provider == "local"
-    assert settings.stt_configured is False  # faster-whisper is optional and not installed in tests
+    # faster-whisper is now a dev dependency and may be installed
+    # stt_configured will be True if faster-whisper is available
 
     openai_only = replace(settings, openai_api_key="sk-test")
     assert openai_only.effective_stt_provider == "openai"

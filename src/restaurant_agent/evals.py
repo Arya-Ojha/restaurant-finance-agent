@@ -9,10 +9,10 @@ Each case runs real questions through the configured LLM/agent and checks the fi
 - exports exist, unsafe SQL never mutates data, prompt injection cannot read files
 
 Usage:
-    python -m restaurant_agent.evals
-    python -m restaurant_agent.evals --filter zomato
-    python -m restaurant_agent.evals --langsmith            # sync dataset + log experiment
-    python -m restaurant_agent.evals --list
+    uv run python -m restaurant_agent.evals
+    uv run python -m restaurant_agent.evals --filter zomato
+    uv run python -m restaurant_agent.evals --langsmith            # sync dataset + log experiment
+    uv run python -m restaurant_agent.evals --list
 """
 from __future__ import annotations
 

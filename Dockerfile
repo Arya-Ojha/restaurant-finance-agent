@@ -1,14 +1,18 @@
-FROM python:3.12-slim
+# Use uv for fast, cached dependency installation
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/src \
-    PIP_NO_CACHE_DIR=1
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
 
 WORKDIR /app
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# Install dependencies first (cached layer)
+COPY pyproject.toml uv.lock* ./
+RUN uv sync --frozen --no-install-project --no-dev
 
+# Copy source code
 COPY src ./src
 COPY "Restaurant chain dummy data Sep-Nov 2026.xlsx" ./
 COPY README.md ./
