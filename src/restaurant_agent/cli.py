@@ -32,7 +32,7 @@ def main() -> None:
     ensure_database(settings, force=args.ingest)
     conn = connect_readonly(settings.duckdb_path)
     try:
-        agent = build_agent(settings, ReadOnlySQL(conn))
+        agent = build_agent(settings, ReadOnlySQL(conn, timeout_seconds=settings.sql_timeout_seconds))
         question = " ".join(args.question).strip()
         if question:
             asyncio.run(_ask(agent, args.chat_id, question))

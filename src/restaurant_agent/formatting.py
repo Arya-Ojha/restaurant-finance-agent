@@ -193,16 +193,23 @@ def split_message(text: str, limit: int = 4000) -> list[str]:
     chunks: list[str] = []
     current: list[str] = []
     current_len = 0
-    for line in text.splitlines():
-        addition = len(line) + 1
-        if current and current_len + addition > limit:
+
+    def flush() -> None:
+        nonlocal current, current_len
+        if current:
             chunks.append("\n".join(current))
             current, current_len = [], 0
+
+    for line in text.splitlines():
         if len(line) > limit:
-            chunks.append(line[:limit])
+            flush()
+            for start in range(0, len(line), limit):
+                chunks.append(line[start : start + limit])
             continue
+        addition = len(line) + 1
+        if current and current_len + addition > limit:
+            flush()
         current.append(line)
         current_len += addition
-    if current:
-        chunks.append("\n".join(current))
+    flush()
     return chunks

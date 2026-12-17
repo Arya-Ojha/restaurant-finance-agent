@@ -7,18 +7,20 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings, get_settings
 from .db import connect_readonly, ensure_database
 from .formatting import split_message
 from .graph import RestaurantAgent, build_agent
+from .limits import RateLimiter
 from .speech import transcribe_audio
 from .sql import ReadOnlySQL
 
 
 class AskRequest(BaseModel):
-    chat_id: str = "api-demo"
+    chat_id: str = Field(default="api-demo", min_length=1, max_length=128)
     text: str
 
 
@@ -49,7 +51,7 @@ def create_app(
             ensure_database(settings)
             conn = connect_readonly(settings.duckdb_path)
             app.state._owned_conn = conn
-            app.state.sql = ReadOnlySQL(conn)
+            app.state.sql = ReadOnlySQL(conn, timeout_seconds=settings.sql_timeout_seconds)
             app.state.agent = build_agent(settings, app.state.sql)
         elif app.state.sql is None:
             app.state.sql = getattr(app.state.agent, "sql", None)
@@ -62,6 +64,8 @@ def create_app(
     app.state.agent = agent
     app.state.sql = sql
     app.state._owned_conn = None
+    limiter = RateLimiter(settings.rate_limit_per_minute)
+    app.state.rate_limiter = limiter
 
     def langsmith_status() -> dict[str, Any]:
         return {
@@ -107,10 +111,36 @@ def create_app(
         agent_obj = getattr(app.state, "agent", None)
         if agent_obj is None:
             raise HTTPException(status_code=503, detail="Agent is not initialised")
-        if not payload.text.strip():
+        question = payload.text.strip()
+        if not question:
             raise HTTPException(status_code=422, detail="text must not be empty")
-        result = await agent_obj.ask(payload.chat_id, payload.text)
+        if len(question) > settings.max_input_chars:
+            raise HTTPException(
+                status_code=422,
+                detail=f"text must be at most {settings.max_input_chars} characters",
+            )
+        if not limiter.allow(payload.chat_id):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many questions for this chat. Please wait a minute and try again.",
+            )
+        result = await agent_obj.ask(payload.chat_id, question)
         return AskResponse(**result)
+
+    @app.get("/exports/{filename}")
+    async def download_export(filename: str) -> FileResponse:
+        export_dir = settings.export_dir.resolve()
+        if Path(filename).name != filename or Path(filename).suffix.lower() not in {".pdf", ".docx"}:
+            raise HTTPException(status_code=404, detail="Export not found")
+        path = (export_dir / filename).resolve()
+        if path.parent != export_dir or not path.is_file():
+            raise HTTPException(status_code=404, detail="Export not found")
+        media_type = (
+            "application/pdf"
+            if path.suffix.lower() == ".pdf"
+            else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+        return FileResponse(path, media_type=media_type, filename=path.name)
 
     @app.post("/telegram/webhook")
     async def telegram_webhook(
@@ -131,6 +161,8 @@ def create_app(
         chat_id = chat.get("id")
         if chat_id is None:
             return {"ok": True, "ignored": True}
+        if not limiter.allow(f"telegram:{chat_id}"):
+            return {"ok": True, "throttled": True}
 
         text = (message.get("text") or "").strip()
         transcript_prefix = ""

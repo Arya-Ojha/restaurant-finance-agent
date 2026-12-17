@@ -37,7 +37,19 @@ def database_ready(path: Path) -> bool:
             if not ready:
                 return False
             count = conn.execute("SELECT COUNT(*) FROM daily_sales").fetchone()[0]
-            return int(count) > 0
+            if int(count) <= 0:
+                return False
+            # A stale database built by an older schema must be rebuilt so the curated
+            # views the prompt describes actually exist.
+            from .views import VIEW_SQL
+
+            views = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT table_name FROM information_schema.tables WHERE table_type = 'VIEW'"
+                ).fetchall()
+            }
+            return set(VIEW_SQL).issubset(views)
         finally:
             conn.close()
     except Exception:

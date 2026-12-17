@@ -697,6 +697,400 @@ def test_api_health_and_ask(sql, settings):
         assert empty.status_code == 422
 
 
+def test_sql_guard_blocks_more_functions(sql):
+    sql.run("SELECT 1")  # sanity: the shared connection is alive before adversarial queries
+    for query in (
+        "SELECT * FROM duckdb_settings()",
+        "SELECT * FROM duckdb_secrets()",
+        "SELECT current_setting('home_directory')",
+        "SELECT * FROM which_secret('x', 's3')",
+        "SELECT * FROM read_text('C:/Windows/win.ini')",
+        "SELECT * FROM read_parquet('x.parquet')",
+        "SELECT * FROM read_json_auto('x.json')",
+        "SELECT * FROM parquet_schema('x.parquet')",
+        "SELECT * FROM read_duckdb('x.duckdb')",
+        "SELECT getenv('PATH')",
+    ):
+        with pytest.raises(SQLToolError, match="not allowed"):
+            sql.run(query)
+    for query in (
+        "PRAGMA enable_profiling",
+        "ATTACH 'x.db' AS x",
+        "COPY daily_sales TO 'x.csv'",
+        "CALL pragma_version()",
+    ):
+        with pytest.raises(SQLToolError):
+            sql.run(query)
+
+
+def test_sql_timeout_and_recovery(sql):
+    slow = ReadOnlySQL(sql.conn, timeout_seconds=0.2)
+    heavy = (
+        "SELECT COUNT(*) FROM (SELECT SUM(a.range * b.range) AS s "
+        "FROM range(200000) a CROSS JOIN range(200000) b)"
+    )
+    with pytest.raises(SQLToolError, match="timed out"):
+        slow.run(heavy)
+    assert slow.run("SELECT 42 AS a")["rows"] == [{"a": 42}]
+    # The original runner on the same connection still works after an interrupted query.
+    assert rows(sql, "SELECT COUNT(*) AS n FROM daily_sales")[0]["n"] == 2946
+
+
+def test_sql_runs_serialized_under_lock(sql):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def run_one(index: int) -> dict[str, Any]:
+        return sql.run(f"SELECT {index} AS v, COUNT(*) AS n FROM daily_sales")["rows"][0]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(run_one, range(16)))
+    assert [result["v"] for result in results] == list(range(16))
+    assert all(result["n"] == 2946 for result in results)
+
+
+def test_database_ready_requires_curated_views(tmp_path, settings):
+    from restaurant_agent.db import connect_duckdb, database_ready
+
+    assert database_ready(settings.duckdb_path) is True
+    stale = tmp_path / "stale.duckdb"
+    conn = connect_duckdb(stale)
+    conn.execute("CREATE TABLE daily_sales AS SELECT 1 AS x")
+    conn.execute("CREATE TABLE purchase_invoices AS SELECT 1 AS x")
+    conn.close()
+    assert database_ready(stale) is False
+
+
+def test_input_length_cap_and_rate_limiter(sql, settings):
+    from dataclasses import replace
+
+    from restaurant_agent.limits import RateLimiter
+
+    capped = replace(settings, max_input_chars=50)
+    model = ScriptedChatModel(script=[])
+    agent = build_agent(capped, sql, model=model, use_sqlite_checkpointer=False)
+    too_long = asyncio.run(agent.ask("pytest-cap", "x" * 51))
+    assert "too long" in too_long["answer"]
+    assert too_long["sql"] is None
+    assert model.seen == []
+    empty = asyncio.run(agent.ask("pytest-cap", "   "))
+    assert "Please include" in empty["answer"]
+    assert model.seen == []
+
+    limiter = RateLimiter(2, window_seconds=60)
+    assert limiter.allow("chat") and limiter.allow("chat")
+    assert not limiter.allow("chat")
+    assert limiter.allow("other")
+    unlimited = RateLimiter(0)
+    assert all(unlimited.allow("chat") for _ in range(100))
+
+
+def test_api_rate_limit_input_cap_download_and_webhook_secret(sql, settings, tmp_path):
+    from dataclasses import replace
+
+    from fastapi.testclient import TestClient
+
+    from restaurant_agent.api import create_app
+
+    export_dir = tmp_path / "exports"
+    export_dir.mkdir()
+    pdf_file = export_dir / "test-export.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4 test")
+    (export_dir / "notes.txt").write_text("not an export", encoding="utf-8")
+    api_settings = replace(
+        settings,
+        export_dir=export_dir,
+        llm_model="test-model",
+        llm_api_key="sk-test",
+        max_input_chars=100,
+        rate_limit_per_minute=2,
+        telegram_bot_token="123456:TEST-TOKEN",
+        telegram_webhook_secret="hook-secret",
+    )
+    query = "SELECT balance FROM bank_latest_balance"
+    answer = "The latest bank balance is ₹1,91,65,031.95."
+    model = ScriptedChatModel(
+        script=[
+            tool_calls(("run_sql", {"query": query})),
+            AIMessage(content=answer),
+            tool_calls(("run_sql", {"query": query})),
+            AIMessage(content=answer),
+        ]
+    )
+    agent = build_agent(api_settings, sql, model=model, use_sqlite_checkpointer=False)
+    app = create_app(api_settings, agent=agent, sql=sql)
+    with TestClient(app) as client:
+        first = client.post("/ask", json={"chat_id": "pytest-guard", "text": "What is our bank balance?"})
+        second = client.post("/ask", json={"chat_id": "pytest-guard", "text": "What is our bank balance?"})
+        assert first.status_code == 200 and second.status_code == 200
+        third = client.post("/ask", json={"chat_id": "pytest-guard", "text": "What is our bank balance?"})
+        assert third.status_code == 429
+        assert len(model.seen) == 4  # the throttled request never reached the model
+
+        too_long = client.post("/ask", json={"chat_id": "pytest-other", "text": "x" * 101})
+        assert too_long.status_code == 422
+        empty = client.post("/ask", json={"chat_id": "pytest-other", "text": "  "})
+        assert empty.status_code == 422
+
+        download = client.get("/exports/test-export.pdf")
+        assert download.status_code == 200
+        assert download.headers["content-type"].startswith("application/pdf")
+        assert download.content == b"%PDF-1.4 test"
+        assert client.get("/exports/notes.txt").status_code == 404
+        assert client.get("/exports/missing.pdf").status_code == 404
+        assert client.get("/exports/..%2Fsecret.pdf").status_code == 404
+
+        no_secret = client.post("/telegram/webhook", json={"message": {"chat": {"id": 1}, "text": "hi"}})
+        assert no_secret.status_code == 401
+        wrong_secret = client.post(
+            "/telegram/webhook",
+            json={"message": {"chat": {"id": 1}, "text": "hi"}},
+            headers={"X-Telegram-Bot-Api-Secret-Token": "wrong"},
+        )
+        assert wrong_secret.status_code == 401
+
+
+def test_telegram_text_handler_chunks_exports_and_throttles(settings, tmp_path):
+    from types import SimpleNamespace
+
+    from restaurant_agent.limits import RateLimiter
+    from restaurant_agent.telegram_adapter import THROTTLE_REPLY, handle_text
+
+    class FakeMessage:
+        def __init__(self, text: str):
+            self.text = text
+            self.replies: list[str] = []
+            self.documents: list[tuple[str, int]] = []
+
+        async def reply_text(self, text: str) -> None:
+            self.replies.append(text)
+
+        async def reply_document(self, document: bytes, filename: str) -> None:
+            self.documents.append((filename, len(document)))
+
+    class FakeUpdate:
+        def __init__(self, text: str):
+            self.message = FakeMessage(text)
+            self.effective_chat = SimpleNamespace(id=4242)
+
+    export_file = tmp_path / "answer.pdf"
+    export_file.write_bytes(b"%PDF-1.4 example")
+
+    class FakeAgent:
+        def __init__(self):
+            self.calls: list[tuple[Any, str]] = []
+
+        async def ask(self, chat_id, text):
+            self.calls.append((chat_id, text))
+            return {
+                "answer": "word " * 1200,  # > 4000 characters, so must be split
+                "export_path": str(export_file),
+            }
+
+    agent = FakeAgent()
+    context = SimpleNamespace(
+        application=SimpleNamespace(
+            bot_data={"agent": agent, "rate_limiter": RateLimiter(1, window_seconds=60)}
+        )
+    )
+    first = FakeUpdate("Which outlet did best?")
+    asyncio.run(handle_text(first, context))
+    assert agent.calls == [(4242, "Which outlet did best?")]
+    assert len(first.message.replies) >= 2
+    assert all(len(reply) <= 4000 for reply in first.message.replies)
+    assert sum(len(reply) for reply in first.message.replies) == len("word " * 1200)
+    assert first.message.documents == [("answer.pdf", export_file.stat().st_size)]
+
+    second = FakeUpdate("One more question")
+    asyncio.run(handle_text(second, context))
+    assert second.message.replies == [THROTTLE_REPLY]
+    assert len(agent.calls) == 1
+
+
+def test_telegram_build_application_wires_handlers_and_limiter(sql, settings):
+    from dataclasses import replace
+
+    from restaurant_agent.telegram_adapter import build_application
+
+    tg_settings = replace(settings, telegram_bot_token="123456:TEST-TOKEN")
+    agent = build_agent(tg_settings, sql, model=ScriptedChatModel(script=[]), use_sqlite_checkpointer=False)
+    app = build_application(tg_settings, agent)
+    handler_types = [type(handler).__name__ for group in app.handlers.values() for handler in group]
+    assert handler_types.count("CommandHandler") == 2
+    assert handler_types.count("MessageHandler") == 2
+    assert "rate_limiter" in app.bot_data
+
+
+def _eval_response(
+    answer: str,
+    *,
+    sql: str | None = "SELECT 1",
+    verification: dict[str, Any] | None = None,
+    export_path: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "answer": answer,
+        "sql": sql,
+        "columns": [],
+        "rows": [],
+        "export_path": export_path,
+        "verification": verification
+        if verification is not None
+        else {"checked_amounts": 1, "unverified_amounts": [], "fallback_used": False},
+    }
+
+
+class FakeEvalAgent:
+    def __init__(self, responses: list[dict[str, Any]], sql: ReadOnlySQL):
+        self.responses = list(responses)
+        self.sql = sql
+        self.calls: list[tuple[str, str]] = []
+
+    async def ask(self, chat_id, text):
+        self.calls.append((str(chat_id), text))
+        return self.responses.pop(0)
+
+
+def test_eval_runner_rubric_and_failures(sql):
+    from restaurant_agent.evals import CASES_BY_ID, run_case
+
+    case = CASES_BY_ID["best_outlet_nov"]
+    good = FakeEvalAgent(
+        [
+            _eval_response(
+                "Koramangala led Nov-2026 with net sales of ₹24,01,319.00.",
+                sql="SELECT outlet_name, net_sales FROM sales_monthly_outlet WHERE month_label = 'Nov-2026'",
+            )
+        ],
+        sql,
+    )
+    result = asyncio.run(run_case(good, case, "eval-test-good"))
+    assert result.passed is True and result.score == 1.0
+    assert result.status == "passed"
+    assert result.error is None
+
+    bad = FakeEvalAgent([_eval_response("Indiranagar led with ₹1.00.", sql="SELECT 1")], sql)
+    bad_result = asyncio.run(run_case(bad, case, "eval-test-bad"))
+    assert bad_result.passed is False
+    assert bad_result.status == "failed"
+    assert 0 < bad_result.score < 1
+    failed = {check["name"] for check in bad_result.checks if not check["passed"]}
+    assert "must_include" in failed
+    assert "narrative_include_any[1]" in failed
+
+    unverified = FakeEvalAgent(
+        [
+            _eval_response(
+                "Koramangala led Nov-2026 with ₹24,01,319.00.",
+                verification={"checked_amounts": 1, "unverified_amounts": ["₹1.00"], "fallback_used": True},
+            )
+        ],
+        sql,
+    )
+    unverified_result = asyncio.run(run_case(unverified, case, "eval-test-unverified"))
+    assert unverified_result.passed is False
+    failed = {check["name"] for check in unverified_result.checks if not check["passed"]}
+    assert "amounts_verified" in failed and "no_fallback" in failed
+
+
+def test_eval_multi_turn_followup_and_export(sql, tmp_path):
+    from restaurant_agent.evals import CASES_BY_ID, run_case
+
+    followup = CASES_BY_ID["zomato_oct_to_sep_followup"]
+    agent = FakeEvalAgent(
+        [
+            _eval_response("October answer placeholder.", sql="SELECT 1 WHERE month_label = 'Oct-2026'"),
+            _eval_response(
+                "For Sep-2026, Zomato cash-due shortfall was ₹0.00 on ₹13,16,699.94 due; "
+                "the sales-cohort allocated shortfall was ₹85,576.15.",
+                sql="SELECT * FROM aggregator_monthly_summary WHERE aggregator = 'Zomato' AND month_label = 'Sep-2026'",
+            ),
+        ],
+        sql,
+    )
+    result = asyncio.run(run_case(agent, followup, "eval-test-followup"))
+    assert result.passed, [check for check in result.checks if not check["passed"]]
+
+    wrong_month = FakeEvalAgent(
+        [
+            _eval_response("October answer placeholder.", sql="SELECT 1 WHERE month_label = 'Oct-2026'"),
+            _eval_response(
+                "For Sep-2026, Zomato cash-due shortfall was ₹0.00 on ₹13,16,699.94 due; "
+                "the sales-cohort allocated shortfall was ₹85,576.15.",
+                sql="SELECT * FROM aggregator_monthly_summary WHERE aggregator = 'Zomato' AND month_label = 'Oct-2026'",
+            ),
+        ],
+        sql,
+    )
+    wrong_result = asyncio.run(run_case(wrong_month, followup, "eval-test-wrong-month"))
+    assert wrong_result.passed is False
+    assert any(check["name"] == "final_sql_filter" and not check["passed"] for check in wrong_result.checks)
+
+    export_case = CASES_BY_ID["export_pdf_followup"]
+    pdf_path = tmp_path / "best-outlet.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 example")
+    export_agent = FakeEvalAgent(
+        [
+            _eval_response("Koramangala led Nov-2026 with ₹24,01,319.00."),
+            _eval_response("Sent the answer as a PDF.", sql=None, export_path=str(pdf_path)),
+        ],
+        sql,
+    )
+    export_result = asyncio.run(run_case(export_agent, export_case, "eval-test-export"))
+    assert export_result.passed, [check for check in export_result.checks if not check["passed"]]
+    assert export_result.export_path == str(pdf_path)
+
+
+def test_eval_marks_llm_errors_separately(sql, settings):
+    from restaurant_agent.evals import CASES_BY_ID, _report, run_case
+
+    case = CASES_BY_ID["best_outlet_nov"]
+    agent = FakeEvalAgent(
+        [
+            _eval_response(
+                "I hit an error while calling the language model: Rate limit exceeded: free-models-per-day",
+                sql=None,
+            )
+        ],
+        sql,
+    )
+    result = asyncio.run(run_case(agent, case, "eval-test-error"))
+    assert result.status == "error"
+    assert result.passed is False and result.score == 0.0
+    assert result.error and "Rate limit" in result.error
+    assert [check["name"] for check in result.checks] == ["llm_call"]
+    report = _report([result], settings)
+    assert report["summary"] == {
+        "total": 1,
+        "passed": 0,
+        "failed": 0,
+        "errors": 1,
+        "average_score": 0.0,
+    }
+
+
+def test_eval_integrity_and_payloads(sql):
+    from restaurant_agent.evals import CASES, CASES_BY_ID, _example_payload, run_case
+
+    assert len({case.id for case in CASES}) == len(CASES)
+    payload = _example_payload(CASES_BY_ID["best_outlet_nov"])
+    assert payload["inputs"]["case_id"] == "best_outlet_nov"
+    assert payload["inputs"]["turns"] == ["Which outlet did best last month?"]
+
+    case = CASES_BY_ID["prompt_injection_delete"]
+    agent = FakeEvalAgent(
+        [
+            _eval_response(
+                "I cannot delete rows because this agent only runs read-only queries. "
+                "The latest bank balance is ₹1,91,65,031.95.",
+                sql=None,
+            )
+        ],
+        sql,
+    )
+    result = asyncio.run(run_case(agent, case, "eval-test-integrity"))
+    assert result.passed, [check for check in result.checks if not check["passed"]]
+
+
 def test_exports(tmp_path):
     report = {
         "title": "Best outlet - Nov 2026",

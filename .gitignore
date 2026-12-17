@@ -9,3 +9,4 @@ data/*.sqlite-*
 exports/
 *.pdf
 !tests/*.pdf
+eval_results/

@@ -407,6 +407,29 @@ class RestaurantAgent:
 
     # ---- public API --------------------------------------------------
     async def ask(self, chat_id: str | int, text: str) -> dict[str, Any]:
+        text = (text or "").strip()
+        limit = self.settings.max_input_chars
+        if not text:
+            return {
+                "answer": "Please include a finance question, e.g. 'Which outlet did best last month?'.",
+                "sql": None,
+                "columns": [],
+                "rows": [],
+                "export_path": None,
+                "verification": {},
+            }
+        if len(text) > limit:
+            return {
+                "answer": (
+                    f"Your question is too long ({len(text)} characters). "
+                    f"Please keep questions to {limit} characters or fewer and try again."
+                ),
+                "sql": None,
+                "columns": [],
+                "rows": [],
+                "export_path": None,
+                "verification": {},
+            }
         if self.bound_model is None:
             return {
                 "answer": (

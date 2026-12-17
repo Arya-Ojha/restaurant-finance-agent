@@ -38,6 +38,9 @@ class Settings:
     langsmith_api_key: str | None = None
     langsmith_project: str = "restaurant-finance-agent"
     langsmith_endpoint: str | None = None
+    max_input_chars: int = 2000
+    sql_timeout_seconds: float = 5.0
+    rate_limit_per_minute: int = 20
 
     @property
     def llm_configured(self) -> bool:
@@ -54,6 +57,30 @@ class Settings:
 
 def _truthy(value: str | None) -> bool:
     return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0, strict: bool = False) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return default
+    if strict and value <= minimum:
+        return default
+    return value if value >= minimum else default
 
 
 def configure_tracing(settings: Settings) -> bool:
@@ -136,4 +163,7 @@ def get_settings(root: Path | None = None) -> Settings:
         langsmith_api_key=langsmith_api_key,
         langsmith_project=langsmith_project,
         langsmith_endpoint=langsmith_endpoint,
+        max_input_chars=_env_int("MAX_INPUT_CHARS", 2000, minimum=1),
+        sql_timeout_seconds=_env_float("SQL_TIMEOUT_SECONDS", 5.0, minimum=0.0, strict=True),
+        rate_limit_per_minute=_env_int("RATE_LIMIT_PER_MINUTE", 20, minimum=0),
     )

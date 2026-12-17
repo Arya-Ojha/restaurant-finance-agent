@@ -35,7 +35,9 @@ Those definitions live in **curated DuckDB views**. The agent has just two LangC
 - **Voice:** OpenAI Whisper API if `OPENAI_API_KEY` is set, otherwise local `faster-whisper`
 - **Exports:** ReportLab (PDF), python-docx (Word)
 - **Observability:** optional LangSmith tracing for LangGraph/LangChain runs (env-driven; off by default)
+- **Guardrails:** read-only SQL guard, row cap, query timeout/lock, input length cap, per-chat rate limit, numeric verification with retry/fallback
 - **Tests:** pytest; deterministic SQL tests plus a scripted fake chat model (no API key needed)
+- **Evals:** live-LLM rubric suite (`python -m restaurant_agent.evals`) with optional LangSmith dataset/experiment logging
 
 ## Demo questions
 
@@ -62,9 +64,28 @@ Ingestion preserves cached workbook values, stores formula text in a `source_for
 `run_sql` in `src/restaurant_agent/sql.py`:
 
 - Connects **read-only** with `enable_external_access=false` (no file reads, no writes, no extension loading).
-- Accepts one statement only, starting with `SELECT` or `WITH`; rejects comments, extra semicolons, DDL/DML keywords, and file/scan functions (`read_csv`, `glob`, `getenv`, etc.).
+- Accepts one statement only, starting with `SELECT` or `WITH`; rejects comments, extra semicolons, DDL/DML keywords, and file/scan/secret functions (`read_csv`, `read_parquet`, `glob`, `getenv`, `current_setting`, `duckdb_*`, etc.).
 - Wraps the query with a row cap (100 rows) and returns `truncated=true` when hit, so the model aggregates instead of dumping raw tables.
+- Runs each query on a short-lived cursor under a lock (the shared DuckDB connection is not used concurrently) and interrupts queries after `SQL_TIMEOUT_SECONDS` (default 5s).
 - Returns SQL errors to the model so it can fix and retry.
+- On startup `database_ready()` checks that all 22 curated views exist, so a stale database built by an older schema is rebuilt automatically.
+
+### 2b. Channel and loop guardrails
+
+- **Input cap:** questions longer than `MAX_INPUT_CHARS` (default 2000) are rejected with a clear message; empty questions get a prompt.
+- **Rate limit:** `RATE_LIMIT_PER_MINUTE` (default 20 per chat id; 0 disables) in the API (`429`) and Telegram handlers.
+- **Loop safety:** at most one verification retry, `recursion_limit=30`, tool calls dispatched only from a fixed tool map, exceptions returned to the model as messages, model output validated before display.
+- **API/Telegram surface:** non-empty text validation, Telegram webhook secret check (`401`), export download endpoint restricted to `.pdf`/`.docx` files inside `EXPORT_DIR` (no path traversal), slugified export filenames.
+
+### 2c. Live-LLM evals
+
+`python -m restaurant_agent.evals` runs 15 live-LLM rubric cases (`src/restaurant_agent/evals.py`) through the real agent and writes a pass/fail report with per-check scores to `eval_results/latest.json` (gitignored):
+
+- Golden-figure cases: best outlet, top-two gap, latest bank balance/date, Zomato Oct both bases, per-outlet Zomato gaps, Swiggy Nov cohort shortfall, overdue vendors + pay-week cash impact, catering receivables, bank Oct flows, cash reconciliation caveat.
+- Behaviour cases: September follow-up memory, PDF export follow-up, out-of-scope forecast refusal, prompt-injected DELETE file/read attempts (checks row counts are unchanged and forbidden content never appears).
+- Every case also checks that quoted rupee amounts pass numeric verification, no deterministic fallback fired, and latency is within the limit.
+- Provider/LLM call errors (rate limits, missing key, network) are reported separately as `error` cases rather than rubric failures; the summary shows `passed/failed/errors` and average check score over scored cases.
+- `--filter <id|category>` runs a subset; `--langsmith` syncs the `restaurant-finance-agent-evals` dataset and logs an experiment with `passed` and `check_score` feedback for run-over-run comparison; `--list` prints case ids.
 
 ### 3. Numeric verification
 
@@ -77,7 +98,7 @@ In `src/restaurant_agent/graph.py`, after the model drafts an answer, every `₹
 
 ### Golden values covered by tests
 
-Run `pytest -q` (20 tests).
+Run `pytest -q` (32 tests).
 
 - Best outlet, Nov 2026 by net sales: **Koramangala — ₹24,01,319**; runner-up **Indiranagar — ₹23,48,949**
 - Zomato Oct 2026 cash-due view: expected **₹24,20,192.77**, received **₹23,00,066.65**, shortfall **₹1,20,126.12**; bank deposits **₹23,00,066.65**; 40 settlements; biggest cash-due gap **Whitefield ₹64,964.27**
@@ -192,12 +213,21 @@ Run the API:
 uvicorn restaurant_agent.api:app --reload --port 8000
 ```
 
-Endpoints: `GET /health` (database/row/view counts plus `llm_configured`, `telegram_configured`, `langsmith_enabled`, `langsmith_project`), `POST /ask` (returns `answer`, `sql`, `columns`, `rows`, `export_path`, `verification`), `POST /telegram/webhook`.
+Endpoints: `GET /health` (database/row/view counts plus `llm_configured`, `telegram_configured`, `langsmith_enabled`, `langsmith_project`), `POST /ask` (returns `answer`, `sql`, `columns`, `rows`, `export_path`, `verification`), `GET /exports/{filename}` (download a generated PDF/Word file from `EXPORT_DIR`), `POST /telegram/webhook`.
 
 Run tests (no API key needed):
 
 ```bash
 pytest -q
+```
+
+Run the live-LLM eval suite (needs an LLM key; optionally logs a LangSmith experiment):
+
+```bash
+python -m restaurant_agent.evals
+python -m restaurant_agent.evals --filter zomato
+python -m restaurant_agent.evals --langsmith
+python -m restaurant_agent.evals --list
 ```
 
 ## Telegram deployment
@@ -250,7 +280,10 @@ src/restaurant_agent/
   speech.py          Whisper API / faster-whisper transcription
   exports.py         PDF and Word generation
   telegram_adapter.py Telegram polling handlers
-  api.py             FastAPI /ask, /health and Telegram webhook
+  api.py             FastAPI /ask, /health, /exports/{filename} and Telegram webhook
+  limits.py          in-memory per-chat rate limiter
+  evals.py           live-LLM rubric eval suite (CLI + optional LangSmith experiment)
   cli.py             local one-shot/interactive CLI
-tests/test_agent.py  golden view tests, SQL guard tests, scripted-model agent tests, export tests
+tests/test_agent.py  golden view tests, SQL guard/timeout tests, scripted-model agent tests,
+                     API/Telegram guardrail tests, eval rubric tests, export tests
 ```

@@ -11,8 +11,11 @@ from .config import Settings, get_settings
 from .db import connect_readonly, ensure_database
 from .formatting import split_message
 from .graph import RestaurantAgent, build_agent
+from .limits import RateLimiter
 from .speech import transcribe_audio
 from .sql import ReadOnlySQL
+
+THROTTLE_REPLY = "I'm getting a lot of questions right now. Please wait a minute and try again."
 
 HELP_TEXT = (
     "Ask me about outlet sales, Swiggy/Zomato payouts, vendor dues, catering receivables or bank balance.\n"
@@ -51,8 +54,19 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(HELP_TEXT)
 
 
+def _throttled(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    limiter: RateLimiter | None = context.application.bot_data.get("rate_limiter")
+    if limiter is not None and update.effective_chat is not None:
+        if not limiter.allow(str(update.effective_chat.id)):
+            return True
+    return False
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
+        return
+    if _throttled(update, context):
+        await update.message.reply_text(THROTTLE_REPLY)
         return
     agent: RestaurantAgent = context.application.bot_data["agent"]
     result = await agent.ask(update.effective_chat.id, update.message.text)
@@ -61,6 +75,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
+        return
+    if _throttled(update, context):
+        await update.message.reply_text(THROTTLE_REPLY)
         return
     settings: Settings = context.application.bot_data["settings"]
     agent: RestaurantAgent = context.application.bot_data["agent"]
@@ -98,6 +115,7 @@ def build_application(settings: Settings, agent: RestaurantAgent) -> Application
     application = Application.builder().token(settings.telegram_bot_token).build()
     application.bot_data["settings"] = settings
     application.bot_data["agent"] = agent
+    application.bot_data["rate_limiter"] = RateLimiter(settings.rate_limit_per_minute)
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
@@ -110,7 +128,8 @@ def run_polling(settings: Settings | None = None) -> None:
     ensure_database(settings)
     conn = connect_readonly(settings.duckdb_path)
     try:
-        agent = build_agent(settings, ReadOnlySQL(conn))
+        sql = ReadOnlySQL(conn, timeout_seconds=settings.sql_timeout_seconds)
+        agent = build_agent(settings, sql)
         application = build_application(settings, agent)
         application.run_polling()
     finally:
