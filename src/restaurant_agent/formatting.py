@@ -1,8 +1,87 @@
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
+
+_COUNT_SUFFIXES = (
+    "_rows",
+    "_orders",
+    "_settlements",
+    "_bills",
+    "_vendors",
+    "_invoices",
+    "_transactions",
+    "_days",
+    "_count",
+    "_seats",
+    "_pax",
+)
+# Count columns whose names do not follow the suffix rule above.
+_COUNT_NAMES = {
+    "orders",
+    "settlements",
+    "bills",
+    "vendors",
+    "transactions",
+    "rows",
+    "count",
+    "row_count",
+    "pax",
+    "seats",
+    "source_row",
+    "vendors_with_outstanding",
+    "vendors_overdue",
+}
+_MONEY_TOKENS = {
+    "sales",
+    "billed",
+    "amount",
+    "expected",
+    "received",
+    "shortfall",
+    "outstanding",
+    "balance",
+    "disbursement",
+    "commission",
+    "penalties",
+    "penalty",
+    "ads",
+    "tds",
+    "deposit",
+    "deposits",
+    "withdrawal",
+    "withdrawals",
+    "paid",
+    "invoiced",
+    "due",
+    "overdue",
+    "payable",
+    "value",
+    "cash",
+    "upi",
+    "card",
+    "gst",
+    "discount",
+    "discounts",
+    "loyalty",
+    "resulting",
+    "margin",
+    "receivable",
+    "petty",
+    "total",
+    "difference",
+    "revenue",
+    "cost",
+    "price",
+    "salary",
+    "rent",
+    "power",
+    "net",
+}
+_PERCENT_MARKERS = ("share", "percent", "%", "percentage", "pct")
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def to_decimal(value: Any) -> Decimal | None:
@@ -43,58 +122,51 @@ def format_inr(value: Any, decimals: int = 2) -> str:
     else:
         whole, fraction = text, ""
     fraction = (fraction + "00")[:decimals] if decimals else ""
-    grouped = _indian_group(("-" if sign else "") + whole)
-    return f"₹{grouped}." + fraction if decimals else f"₹{grouped}"
+    grouped = _indian_group(whole)
+    rupee = f"{sign}₹{grouped}"
+    return f"{rupee}.{fraction}" if decimals else rupee
+
+
+def _tokens(lower: str) -> set[str]:
+    return {token for token in re.split(r"[^a-z0-9]+", lower) if token}
+
+
+def _is_count_column(lower: str) -> bool:
+    if lower in _COUNT_NAMES:
+        return True
+    return any(lower.endswith(suffix) for suffix in _COUNT_SUFFIXES)
+
+
+def _is_money_column(lower: str) -> bool:
+    return bool(_tokens(lower) & _MONEY_TOKENS)
 
 
 def format_value(column: str, value: Any) -> str:
     if value is None or value == "":
         return "—"
+    lower = column.lower()
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
     if isinstance(value, (datetime, date)):
         return value.strftime("%d %b %Y")
-    lower = column.lower()
-    if isinstance(value, (Decimal, int, float)) and any(
-        marker in lower
-        for marker in ("share", "percent", "%", "percentage")
-    ):
-        return f"{float(value):,.2f}%"
-    money_markers = (
-        "sales", "billed", "amount", "expected", "received", "shortfall", "outstanding",
-        "balance", "disbursement", "commission", "penalt", "ads", "tds", "deposit",
-        "withdrawal", "paid", "invoiced", "due", "overdue", "payable", "value", "cash",
-        "upi", "gst", "discount", "loyalty", "resulting", "margin",
-    )
-    count_markers = (
-        "rows", "row count", "count", "settlements", "bills", "vendors",
-        "transactions", "orders", "pax", "seats", "credit_days", "credit days",
-        "days", "source rows",
-    )
-    has_count = any(marker in lower for marker in count_markers)
-    money_exceptions = (
-        lower.startswith("overdue")
-        or "outstanding" in lower
-        or "not_yet_due" in lower
-        or "amount_due" in lower
-    )
-    if isinstance(value, (Decimal, int, float)) and has_count and not money_exceptions:
-        return f"{float(value):,.0f}" if isinstance(value, float) else str(value)
-    if isinstance(value, (Decimal, int, float)) and any(marker in lower for marker in money_markers):
-        return format_inr(value)
-    if isinstance(value, float):
-        return f"{value:,.2f}"
+    if isinstance(value, str) and _ISO_DATE.fullmatch(value) and "date" in lower:
+        try:
+            return date.fromisoformat(value).strftime("%d %b %Y")
+        except ValueError:
+            return value
+    if isinstance(value, (Decimal, int, float)):
+        if any(marker in lower for marker in _PERCENT_MARKERS):
+            return f"{float(value):,.2f}%"
+        if _is_count_column(lower):
+            if isinstance(value, float) and value.is_integer():
+                return str(int(value))
+            return str(value) if isinstance(value, int) else f"{value:,.0f}"
+        if _is_money_column(lower):
+            return format_inr(value)
+        if isinstance(value, float):
+            return f"{value:,.2f}"
+        return str(value)
     return str(value)
-
-
-def _is_money_column(column: str) -> bool:
-    lower = column.lower()
-    return any(
-        marker in lower
-        for marker in (
-            "sales", "billed", "amount", "expected", "received", "shortfall", "outstanding",
-            "balance", "commission", "penalt", "ads", "tds", "deposit", "withdrawal", "paid",
-            "invoiced", "gst", "discount", "loyalty", "cash", "upi", "resulting",
-        )
-    )
 
 
 def render_table(rows: list[dict[str, Any]], limit: int | None = None) -> str:
@@ -113,44 +185,6 @@ def render_table(rows: list[dict[str, Any]], limit: int | None = None) -> str:
     if limit is not None and len(rows) > limit:
         lines.append(f"… {len(rows) - limit} more row(s) omitted; ask for a PDF/Word export for the full table.")
     return "\n".join(lines)
-
-
-def result_to_text(result: dict[str, Any]) -> str:
-    parts: list[str] = [str(result.get("title", "Result"))]
-    headline = result.get("headline") or {}
-    if headline:
-        parts.append("")
-        for label, value in headline.items():
-            if isinstance(value, (dict, list)):
-                continue
-            parts.append(f"{label}: {format_value(str(label), value)}")
-    table = result.get("table") or []
-    if table:
-        display_columns = result.get("display_columns")
-        display_table = table
-        if display_columns:
-            display_table = [
-                {column: row.get(column, "") for column in display_columns} for row in table
-            ]
-        parts.extend(["", render_table(display_table, limit=result.get("display_row_limit", 20))])
-    for section_name, section in (result.get("sections") or {}).items():
-        if isinstance(section, dict) and section.get("headline"):
-            parts.extend(["", str(section_name).replace("_", " ").title() + ":"])
-            for label, value in section["headline"].items():
-                if not isinstance(value, (dict, list)):
-                    parts.append(f"  {label}: {format_value(str(label), value)}")
-    basis = result.get("basis")
-    if basis:
-        parts.extend(["", f"Basis: {basis}"])
-    caveats = result.get("caveats") or []
-    if caveats:
-        parts.append("Notes:")
-        parts.extend(f"- {caveat}" for caveat in caveats)
-    sources = result.get("sources") or []
-    if sources:
-        parts.append("Sources:")
-        parts.extend(f"- {source}" for source in sources)
-    return "\n".join(parts).strip()
 
 
 def split_message(text: str, limit: int = 4000) -> list[str]:

@@ -8,11 +8,22 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .config import Settings, get_settings
-from .db import connect_duckdb, ensure_database
+from .db import connect_readonly, ensure_database
 from .formatting import split_message
 from .graph import RestaurantAgent, build_agent
 from .speech import transcribe_audio
-from .tools import FinanceTools
+from .sql import ReadOnlySQL
+
+HELP_TEXT = (
+    "Ask me about outlet sales, Swiggy/Zomato payouts, vendor dues, catering receivables or bank balance.\n"
+    "Examples:\n"
+    "- How much did Zomato pay us in October, and does it match our sales?\n"
+    "- Compare Zomato payouts to sales for each outlet in October. Which gap is biggest?\n"
+    "- Which vendors haven't we paid, and how much do we owe them?\n"
+    "- Which vendors are overdue, and what happens to cash if we pay them all this week?\n"
+    "- Which outlet did best last month?\n"
+    "Follow-ups work too: 'What about September?' or 'Send that as a PDF.'"
+)
 
 
 async def _send_result(update: Update, result: dict) -> None:
@@ -37,9 +48,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    agent: RestaurantAgent = context.application.bot_data["agent"]
-    result = await agent.ask(update.effective_chat.id, "/help")
-    await _send_result(update, result)
+    await update.message.reply_text(HELP_TEXT)
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -99,9 +108,9 @@ def build_application(settings: Settings, agent: RestaurantAgent) -> Application
 def run_polling(settings: Settings | None = None) -> None:
     settings = settings or get_settings()
     ensure_database(settings)
-    conn = connect_duckdb(settings.duckdb_path, read_only=True)
+    conn = connect_readonly(settings.duckdb_path)
     try:
-        agent = build_agent(settings, FinanceTools(conn))
+        agent = build_agent(settings, ReadOnlySQL(conn))
         application = build_application(settings, agent)
         application.run_polling()
     finally:

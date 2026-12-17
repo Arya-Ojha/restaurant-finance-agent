@@ -1,31 +1,60 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import sqlite3
-from typing import Any, TypedDict
+from decimal import Decimal, InvalidOperation
+from typing import Annotated, Any, TypedDict
 
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 
 from .config import Settings
-from .db import jsonable
-from .exports import export_result
-from .formatting import result_to_text
-from .intents import Intent, parse_intent
-from .tools import FinanceTools, build_langchain_tools
+from .formatting import format_inr, render_table
+from .prompts import build_system_prompt
+from .sql import ReadOnlySQL
+from .tools import build_langchain_tools
+from .views import describe_schema
+
+MONEY_RE = re.compile(
+    r"(?:₹|Rs\.?|INR)\s*(-?[\d,]+(?:\.\d+)?)|(-?[\d,]+(?:\.\d+)?)\s*(?:₹|Rs\.?|INR)",
+    re.IGNORECASE,
+)
+PLAIN_NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+TOLERANCE = Decimal("0.02")
 
 
 class AgentState(TypedDict, total=False):
     chat_id: str
     user_text: str
-    intent: dict[str, Any]
-    last_intent: dict[str, Any]
-    tool_result: dict[str, Any]
-    last_tool_result: dict[str, Any]
-    answer_text: str
+    messages: Annotated[list[Any], add_messages]
+    last_result: dict[str, Any] | None
+    last_narrative: str
     export_path: str | None
-    export_format: str | None
-    error: str | None
+    answer_text: str
+    turn_results: list[dict[str, Any]]
+    retried: bool
+    needs_retry: bool
+    verification: dict[str, Any]
+
+
+def _message_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and part.get("type") == "text":
+                parts.append(str(part.get("text") or ""))
+        return "\n".join(part for part in parts if part).strip()
+    return str(content).strip()
 
 
 def _build_checkpointer(settings: Settings, use_sqlite: bool):
@@ -46,172 +75,323 @@ def _build_checkpointer(settings: Settings, use_sqlite: bool):
     return MemorySaver(), None
 
 
+def _create_model(settings: Settings):
+    if not settings.llm_configured:
+        return None
+    from langchain.chat_models import init_chat_model
+
+    return init_chat_model(
+        model=settings.llm_model,
+        model_provider=settings.llm_provider,
+        api_key=settings.effective_llm_key,
+        temperature=0,
+    )
+
+
+def _to_decimal(text: Any) -> Decimal | None:
+    if text is None:
+        return None
+    cleaned = str(text).replace(",", "").strip()
+    if not cleaned:
+        return None
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:
+        return None
+
+
+def _numbers_in_rows(rows: list[dict[str, Any]]) -> set[Decimal]:
+    values: set[Decimal] = set()
+    for row in rows:
+        for value in (row or {}).values():
+            if isinstance(value, bool) or value is None:
+                continue
+            if isinstance(value, (int, float, Decimal)):
+                number = _to_decimal(value)
+                if number is not None:
+                    values.add(number)
+            elif isinstance(value, str) and re.fullmatch(r"-?\d+(?:\.\d+)?", value.strip()):
+                number = _to_decimal(value)
+                if number is not None:
+                    values.add(number)
+    return values
+
+
+def verify_amounts(narrative: str, turn_results: list[dict[str, Any]], user_text: str = "") -> dict[str, Any]:
+    """Check every ₹/Rs amount in the drafted answer against SQL tool output."""
+    quoted: list[Decimal] = []
+    for match in MONEY_RE.finditer(narrative or ""):
+        raw = match.group(1) or match.group(2)
+        number = _to_decimal(raw)
+        if number is not None:
+            quoted.append(number)
+    base: set[Decimal] = set()
+    for item in turn_results:
+        result = item.get("result") or {}
+        base |= _numbers_in_rows(result.get("rows") or [])
+    for token in PLAIN_NUMBER_RE.findall(user_text or ""):
+        number = _to_decimal(token)
+        if number is not None:
+            base.add(number)
+    allowed = set(base)
+    numbers = sorted(base)
+    if len(numbers) <= 400:
+        for index, first in enumerate(numbers):
+            for second in numbers[index:]:
+                allowed.add(abs(first - second))
+                allowed.add(abs(first + second))
+    unverified: list[str] = []
+    for amount in quoted:
+        target = abs(amount)
+        if not any(abs(target - candidate) <= TOLERANCE for candidate in allowed):
+            formatted = format_inr(amount)
+            if formatted not in unverified:
+                unverified.append(formatted)
+    return {"checked_amounts": len(quoted), "unverified_amounts": unverified}
+
+
+def _render_answer(narrative: str, turn_result: dict[str, Any] | None) -> str:
+    parts = [narrative.strip()]
+    if turn_result:
+        result = turn_result.get("result") or {}
+        rows = result.get("rows") or []
+        parts.append("")
+        suffix = ", truncated" if result.get("truncated") else ""
+        parts.append(f"Supporting data ({result.get('row_count', len(rows))} row(s){suffix}):")
+        if rows:
+            parts.append(render_table(rows, limit=30))
+        else:
+            parts.append("No rows returned.")
+        parts.append("")
+        parts.append(f"SQL: {str(turn_result.get('sql') or '').strip()}")
+    return "\n".join(parts).strip()
+
+
 class RestaurantAgent:
+    """LangGraph tool-calling agent: LLM -> run_sql/export -> verify -> answer."""
+
     def __init__(
         self,
         settings: Settings,
-        tools: FinanceTools,
+        sql: ReadOnlySQL,
         *,
+        model=None,
         use_sqlite_checkpointer: bool = True,
     ):
         self.settings = settings
-        self.tools = tools
-        self.langchain_tools = build_langchain_tools(tools)
+        self.sql = sql
+        self.langchain_tools = build_langchain_tools(sql, settings.export_dir)
+        self.tool_map = {tool.name: tool for tool in self.langchain_tools}
+        self.model = model if model is not None else _create_model(settings)
+        self.bound_model = self.model.bind_tools(self.langchain_tools) if self.model is not None else None
+        self.context = sql.data_context()
+        self.system_prompt = build_system_prompt(describe_schema(sql.conn), self.context)
         self._checkpointer, self._checkpoint_conn = _build_checkpointer(
             settings, use_sqlite_checkpointer
         )
         self.graph = self._build_graph()
 
-    def _build_graph(self):
-        def parse_intent_node(state: AgentState) -> AgentState:
-            context = jsonable(self.tools.data_context())
-            intent = parse_intent(
-                state.get("user_text", ""),
-                state.get("last_intent"),
-                context,
-                self.settings,
-            )
-            return {"intent": intent.model_dump(), "export_format": intent.export_format}
+    # ---- graph nodes -------------------------------------------------
+    def _agent_node(self, state: AgentState) -> dict[str, Any]:
+        history = self._history_for_model(state.get("messages") or [])
+        try:
+            response = self.bound_model.invoke([SystemMessage(content=self.system_prompt)] + history)
+        except Exception as exc:
+            response = AIMessage(content=f"I hit an error while calling the language model: {exc}")
+        return {"messages": [response], "needs_retry": False}
 
-        def execute_tool_node(state: AgentState) -> AgentState:
-            intent = Intent.model_validate(state.get("intent") or {})
-            result: dict[str, Any]
-            action = intent.action
-            if action == "export":
-                result = state.get("last_tool_result") or {
-                    "title": "Nothing to export yet",
-                    "headline": {"Message": "Ask a finance question first, then ask me to send it as PDF or Word."},
-                    "table": [],
-                    "basis": "",
-                    "caveats": [],
-                    "sources": [],
-                }
-            elif action == "greeting":
-                result = {
-                    "title": "Hello",
-                    "headline": {"Message": "Ask me about sales, aggregator payouts, vendor dues, catering receivables or bank balance."},
-                    "table": [],
-                    "basis": "",
-                    "caveats": [],
-                    "sources": [],
-                }
-            elif action == "help":
-                result = {
-                    "title": "How to ask",
-                    "headline": {
-                        "Example 1": "How much did Zomato pay us in October, and does it match our sales?",
-                        "Example 2": "Which vendors haven't we paid, and how much do we owe them?",
-                        "Example 3": "Which outlet did best last month?",
-                        "Bonus": "Compare Zomato payouts to sales for each outlet in October. Which gap is biggest?",
-                        "Cash scenario": "Which vendors are overdue, and what happens to cash if we pay them all this week?",
-                        "Follow-up": "What about September? / Send that as a PDF.",
-                    },
-                    "table": [],
-                    "basis": "",
-                    "caveats": [],
-                    "sources": [],
-                }
-            elif action == "best_outlet":
-                result = self.tools.best_outlet(intent.month_label)
-            elif action == "aggregator_payout_vs_sales":
-                result = self.tools.aggregator_payout_vs_sales(
-                    intent.aggregator or "Zomato",
-                    intent.month_label,
-                    intent.outlet_name,
+    def _history_for_model(self, messages: list[Any]) -> list[Any]:
+        """Keep previous turns' Q/A text; keep tool calls/results only for the current turn."""
+        last_human = -1
+        for index, message in enumerate(messages):
+            if isinstance(message, HumanMessage):
+                last_human = index
+        prior = messages[:last_human] if last_human > 0 else []
+        current = messages[last_human:] if last_human >= 0 else list(messages)
+        kept: list[Any] = []
+        for message in prior:
+            if getattr(message, "tool_calls", None):
+                continue
+            if isinstance(message, (HumanMessage, AIMessage)) and _message_text(message.content):
+                kept.append(message)
+        return kept + current
+
+    def _tools_node(self, state: AgentState) -> dict[str, Any]:
+        messages = state.get("messages") or []
+        last = messages[-1] if messages else None
+        tool_calls = list(getattr(last, "tool_calls", None) or [])
+        out_messages: list[ToolMessage] = []
+        updates: dict[str, Any] = {}
+        turn_results = list(state.get("turn_results") or [])
+        export_path = state.get("export_path")
+
+        for index, call in enumerate(tool_calls):
+            name = str(call.get("name") or "")
+            args = dict(call.get("args") or {})
+            call_id = str(call.get("id") or f"call_{index}")
+            tool = self.tool_map.get(name)
+            if tool is None:
+                content = json.dumps(
+                    {"ok": False, "error": f"Unknown tool '{name}'. Use run_sql or export_last_result."}
                 )
-            elif action == "vendor_aging":
-                result = self.tools.vendor_aging(intent.asof_date, intent.overdue_only)
-            elif action == "pay_vendors_scenario":
-                result = self.tools.pay_vendors_scenario(
-                    intent.asof_date,
-                    intent.horizon_days,
-                    intent.include_all,
-                )
-            elif action == "catering_receivables":
-                result = self.tools.catering_receivables(intent.asof_date)
-            elif action == "bank_summary":
-                result = self.tools.bank_summary(intent.month_label, intent.asof_date)
-            elif action == "cash_reconciliation":
-                result = self.tools.cash_reconciliation(intent.month_label, intent.outlet_name)
             else:
-                result = self.tools.summarize_sales(
-                    intent.month_label,
-                    intent.outlet_name,
-                    intent.channel,
-                )
-            result = jsonable(result)
+                invoke_args = dict(args)
+                if name == "export_last_result":
+                    export_state = dict(state)
+                    if updates.get("last_result"):
+                        export_state["last_result"] = updates["last_result"]
+                    invoke_args["state"] = export_state
+                try:
+                    raw_output = tool.invoke(invoke_args)
+                    content = raw_output if isinstance(raw_output, str) else json.dumps(raw_output, ensure_ascii=False)
+                except Exception as exc:
+                    content = json.dumps({"ok": False, "error": f"Tool error: {exc}"}, ensure_ascii=False)
+            try:
+                payload = json.loads(content)
+            except Exception:
+                payload = {}
+            if name == "run_sql" and payload.get("ok"):
+                result = {
+                    key: payload.get(key)
+                    for key in ("columns", "rows", "row_count", "truncated", "max_rows")
+                }
+                turn_results.append({"sql": str(args.get("query") or ""), "result": result})
+                updates["last_result"] = {
+                    "question": state.get("user_text") or "",
+                    "sql": str(args.get("query") or ""),
+                    **result,
+                }
+            elif name == "export_last_result" and payload.get("ok") and payload.get("path"):
+                export_path = payload["path"]
+            out_messages.append(ToolMessage(content=content, tool_call_id=call_id, name=name or "tool"))
+
+        updates["messages"] = out_messages
+        updates["turn_results"] = turn_results
+        if export_path:
+            updates["export_path"] = export_path
+        return updates
+
+    def _finalize_node(self, state: AgentState) -> dict[str, Any]:
+        messages = state.get("messages") or []
+        last = messages[-1] if messages else None
+        narrative = _message_text(getattr(last, "content", "")) or (
+            "I could not produce an answer for that question. Please try rephrasing it."
+        )
+        turn_results = state.get("turn_results") or []
+        verification = verify_amounts(narrative, turn_results, state.get("user_text") or "")
+
+        if verification["unverified_amounts"] and not state.get("retried"):
+            bad = ", ".join(verification["unverified_amounts"][:8])
+            feedback = (
+                f"Your draft answer quoted amounts that do not match the SQL tool results: {bad}. "
+                "Rewrite the answer using only figures returned by run_sql (run another query if you need a "
+                "different calculation). Format rupees with Indian digit grouping and two decimals, e.g. "
+                "₹24,20,192.77; do not use lakh/crore, do not round to whole rupees, and do not include tables."
+            )
             return {
-                "tool_result": result,
-                "last_tool_result": result,
-                "last_intent": intent.model_dump(),
+                "needs_retry": True,
+                "retried": True,
+                "verification": verification,
+                "messages": [SystemMessage(content=feedback)],
             }
 
-        def verify_result_node(state: AgentState) -> AgentState:
-            result = dict(state.get("tool_result") or {})
-            if not result.get("title"):
-                result["title"] = "Result"
-            if "headline" not in result:
-                result["headline"] = {}
-            if "sources" not in result:
-                result["sources"] = []
-            return {"tool_result": result, "last_tool_result": result}
+        fallback_used = bool(verification["unverified_amounts"])
+        if fallback_used:
+            narrative = (
+                "I could not verify every amount in the drafted wording against the database, so here are "
+                "the exact figures returned by the query:"
+            )
+        verification["fallback_used"] = fallback_used
+        current = turn_results[-1] if turn_results else None
+        return {
+            "answer_text": _render_answer(narrative, current),
+            # An export-only turn must not overwrite the narrative of the last data answer,
+            # otherwise a later export would use "Sent the ... as a PDF" as its summary.
+            "last_narrative": narrative if turn_results else (state.get("last_narrative") or narrative),
+            "needs_retry": False,
+            "verification": verification,
+        }
 
-        def compose_answer_node(state: AgentState) -> AgentState:
-            return {"answer_text": result_to_text(state.get("tool_result") or {})}
+    # ---- graph wiring ------------------------------------------------
+    def _route_after_agent(self, state: AgentState) -> str:
+        messages = state.get("messages") or []
+        last = messages[-1] if messages else None
+        return "tools" if getattr(last, "tool_calls", None) else "finalize"
 
-        def export_result_node(state: AgentState) -> AgentState:
-            intent = Intent.model_validate(state.get("intent") or {})
-            export_format = intent.export_format or state.get("export_format")
-            if not export_format:
-                return {}
-            result = state.get("tool_result") or state.get("last_tool_result")
-            if not result:
-                return {"error": "Nothing to export"}
-            path = export_result(result, export_format, self.settings.export_dir)
-            answer = state.get("answer_text", "")
-            return {
-                "export_path": str(path),
-                "answer_text": f"{answer}\n\nExport created: {path.name}",
-            }
+    def _route_after_finalize(self, state: AgentState) -> str:
+        return "agent" if state.get("needs_retry") else END
 
+    def _build_graph(self):
         builder = StateGraph(AgentState)
-        builder.add_node("parse_intent", parse_intent_node)
-        builder.add_node("execute_tool", execute_tool_node)
-        builder.add_node("verify_result", verify_result_node)
-        builder.add_node("compose_answer", compose_answer_node)
-        builder.add_node("export_result", export_result_node)
-        builder.add_edge(START, "parse_intent")
-        builder.add_edge("parse_intent", "execute_tool")
-        builder.add_edge("execute_tool", "verify_result")
-        builder.add_edge("verify_result", "compose_answer")
-        builder.add_edge("compose_answer", "export_result")
-        builder.add_edge("export_result", END)
+        builder.add_node("agent", self._agent_node)
+        builder.add_node("tools", self._tools_node)
+        builder.add_node("finalize", self._finalize_node)
+        builder.add_edge(START, "agent")
+        builder.add_conditional_edges("agent", self._route_after_agent, {"tools": "tools", "finalize": "finalize"})
+        builder.add_edge("tools", "agent")
+        builder.add_conditional_edges("finalize", self._route_after_finalize, {"agent": "agent", END: END})
         return builder.compile(checkpointer=self._checkpointer)
 
+    # ---- public API --------------------------------------------------
     async def ask(self, chat_id: str | int, text: str) -> dict[str, Any]:
-        # The finance tools and SqliteSaver are synchronous; run the compiled
-        # graph in a worker thread so async channels (Telegram/FastAPI) stay responsive.
-        result = await asyncio.to_thread(
-            self.graph.invoke,
-            {"chat_id": str(chat_id), "user_text": text},
-            {"configurable": {"thread_id": str(chat_id)}},
-        )
+        if self.bound_model is None:
+            return {
+                "answer": (
+                    "The LLM is not configured, so I cannot interpret questions yet. Set LLM_MODEL and "
+                    "OPENAI_API_KEY (or LLM_API_KEY), then restart the bot. The DuckDB views are built and ready."
+                ),
+                "sql": None,
+                "columns": [],
+                "rows": [],
+                "export_path": None,
+                "verification": {},
+            }
+        initial: AgentState = {
+            "chat_id": str(chat_id),
+            "user_text": text,
+            "messages": [HumanMessage(content=text)],
+            "answer_text": "",
+            "export_path": None,
+            "turn_results": [],
+            "retried": False,
+            "needs_retry": False,
+            "verification": {},
+        }
+        try:
+            # LangChain/LangGraph calls are synchronous; run in a worker thread so async
+            # channels (Telegram/FastAPI) stay responsive.
+            result = await asyncio.to_thread(
+                self.graph.invoke,
+                initial,
+                {"configurable": {"thread_id": f"sql-agent:{chat_id}"}, "recursion_limit": 30},
+            )
+        except Exception as exc:
+            return {
+                "answer": f"I could not complete that request: {exc}",
+                "sql": None,
+                "columns": [],
+                "rows": [],
+                "export_path": None,
+                "verification": {},
+            }
+        turn_results = result.get("turn_results") or []
+        current = turn_results[-1] if turn_results else None
+        current_result = current["result"] if current else {}
         return {
-            "answer": result.get("answer_text", ""),
-            "intent": result.get("intent") or {},
-            "tool_result": result.get("tool_result") or {},
+            "answer": result.get("answer_text") or "",
+            "sql": current["sql"] if current else None,
+            "columns": current_result.get("columns") or [],
+            "rows": current_result.get("rows") or [],
             "export_path": result.get("export_path"),
+            "verification": result.get("verification") or {},
         }
 
 
 def build_agent(
     settings: Settings,
-    tools: FinanceTools,
+    sql: ReadOnlySQL,
     *,
+    model=None,
     use_sqlite_checkpointer: bool = True,
 ) -> RestaurantAgent:
-    return RestaurantAgent(
-        settings,
-        tools,
-        use_sqlite_checkpointer=use_sqlite_checkpointer,
-    )
+    return RestaurantAgent(settings, sql, model=model, use_sqlite_checkpointer=use_sqlite_checkpointer)

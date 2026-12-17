@@ -1,109 +1,144 @@
 # Namma Oota Kitchens Finance Agent
 
-A LangGraph agent that answers restaurant finance questions from the dummy Sep–Nov 2026 workbook over Telegram (text or voice note), a small FastAPI API, or a local CLI. It can also return the answer as a PDF or Word document.
+A LangGraph tool-calling agent that answers ad-hoc finance questions from the dummy Sep–Nov 2026 restaurant workbook over Telegram (text or voice note), a FastAPI API, or a local CLI. Answers can be exported as PDF or Word.
 
-The LLM/LangChain layer handles language, intent and conversation state only. Every financial figure is produced by deterministic Python/DuckDB tools and then formatted from the tool result.
+The LLM writes and interprets SQL; every number comes from DuckDB. A single guarded read-only SQL tool runs over curated views that encode the workbook's metric definitions, and a numeric verifier checks every rupee amount in the drafted answer against the query result.
+
+## Architecture
+
+```text
+Telegram text/voice ─┐
+FastAPI /ask ────────┼─> LangGraph tool-calling loop ─> run_sql (guarded, read-only) ─> DuckDB curated views
+CLI ─────────────────┘         │                                    │
+                               ├─ export_last_result ─> PDF / Word  └─ rows appended as supporting table + SQL
+                               └─ numeric verifier: retry once with feedback, then exact table fallback
+Workbook (.xlsx) ─> openpyxl ingestion (cached values + formula audit) ─> DuckDB tables + views
+```
+
+### Design choice
+
+The hard part of this dataset is not writing SQL — it is the metric definitions that are easy to get wrong:
+
+- cash-due month (by `payout_date`) vs sales-cohort month (weekly settlements straddling month-end)
+- settlement `Net order value` ties to Daily sales **Net sales**, not **Total billed** (5% GST on sales)
+- the sheet's `Difference` column is blank for `Not received`/`Pending` rows and must be recomputed
+- vendor ageing buckets and the "due on as-of date = not yet due" boundary
+- part-paid catering invoices that are overdue even when status is not `Overdue`
+
+Those definitions live in **curated DuckDB views**. The agent has just two LangChain tools: one read-only SQL tool (`run_sql`) and one export tool (`export_last_result`). There is no intent schema, per-question code path, or rule-based question parser — the model chooses views and writes any SELECT it needs at query time.
+
+### Tech stack
+
+- **Agent:** LangGraph `StateGraph` with SQLite checkpointing per chat; LangChain chat model tool-calling (`init_chat_model` + `StructuredTool`)
+- **Data:** `openpyxl` ingestion into DuckDB; `Decimal` source values; 22 curated views
+- **Channels:** Telegram Bot API (`python-telegram-bot`, polling or webhook), FastAPI, CLI
+- **Voice:** OpenAI Whisper API if `OPENAI_API_KEY` is set, otherwise local `faster-whisper`
+- **Exports:** ReportLab (PDF), python-docx (Word)
+- **Tests:** pytest; deterministic SQL tests plus a scripted fake chat model (no API key needed)
 
 ## Demo questions
-
-Try:
 
 - “How much did Zomato pay us in October, and does it match our sales?”
 - “Compare Zomato payouts to sales for each outlet in October. Which gap is biggest?”
 - “Which vendors haven't we paid, and how much do we owe them?”
 - “Which vendors are overdue, and what happens to cash if we pay them all this week?”
 - “Which outlet did best last month?”
-- Follow-ups such as “What about September?” or “Send that as a PDF.”
-
-## Architecture
-
-```text
-Telegram text/voice ─┐
-FastAPI /ask ────────┼─> LangGraph agent ─> structured intent ─> deterministic DuckDB tools ─> verifier ─> formatter ─> chat reply / PDF / Word
-Local CLI ───────────┘        ▲
-                              └─ checkpointed conversation state (follow-ups)
-Workbook (.xlsx) ─> openpyxl ingestion (cached values + formula audit) ─> DuckDB tables/views ─┘
-```
-
-### Tech stack
-
-- **Backend:** Python 3.11+, FastAPI, Pydantic v2, Uvicorn
-- **Agent:** LangGraph state graph with SQLite checkpointing; LangChain structured outputs and `StructuredTool`s
-- **Channel:** Telegram Bot API (`python-telegram-bot`) — polling locally or webhook when hosted
-- **Data:** `openpyxl` ingestion into DuckDB; `Decimal` money handling
-- **Voice:** OpenAI Whisper API (`whisper-1`) if `OPENAI_API_KEY` is set, otherwise local `faster-whisper` if installed
-- **Exports:** ReportLab (PDF), python-docx (Word)
-- **Tests:** pytest golden reconciliation tests
+- Follow-ups: “What about September?” / “Send that as a PDF.” / “Send that as Word.”
 
 ## How the numbers are checked
 
-Ingestion preserves the workbook’s cached values, stores formula text in a `source_formulas` audit table, and keeps the source Excel row on every record. Derived sheet values are not trusted at query time; metrics are recomputed from the underlying transaction sheets.
+### 1. Ingestion checks
 
-Automated checks in `restaurant_agent.ingest.quality_checks` currently verify:
+Ingestion preserves cached workbook values, stores formula text in a `source_formulas` audit table, and keeps the source Excel row on every record. Automated checks in `restaurant_agent.ingest.quality_checks` verify:
 
 - Daily sales arithmetic errors: **0**
-- Aggregator settlement ↔ Daily sales tie mismatches: **0 of 208**  
-  (orders, Net order value, commission, GST on commission and penalties by outlet/channel/period)
-- Vendor payables snapshot mismatches: **0 of 50 vendors**, excluding the sheet’s Total row
+- Aggregator settlement ↔ Daily sales tie mismatches: **0 of 208** (orders, Net order value, commission, GST on commission, penalties by outlet/channel/period)
+- Vendor payables snapshot mismatches: **0 of 50 vendors** (excluding the sheet Total row)
 - Bank balance sequence errors: **0**
-- All 190 received aggregator payouts match bank deposits by date and amount
-- All 720 card settlements equal 98.2% of prior-day POS Card sales; all 720 UPI settlements equal prior-day POS/app-report UPI
 
-Headline golden values used in tests include:
+### 2. Guarded SQL tool
 
-- Best outlet, Nov 2026 by net sales: **Koramangala — ₹24,01,319**
-- Zomato October cash received (Payout date basis): **₹23,00,066.65**; expected due that month **₹24,20,192.77**
-- Zomato October sales net: **₹28,83,611**
-- Vendor outstanding at 30 Nov 2026: **₹42,11,215.50**; overdue **₹18,60,082.70**
-- Bank closing balance 30 Nov 2026: **₹1,91,65,031.95**
+`run_sql` in `src/restaurant_agent/sql.py`:
 
-Run:
+- Connects **read-only** with `enable_external_access=false` (no file reads, no writes, no extension loading).
+- Accepts one statement only, starting with `SELECT` or `WITH`; rejects comments, extra semicolons, DDL/DML keywords, and file/scan functions (`read_csv`, `glob`, `getenv`, etc.).
+- Wraps the query with a row cap (100 rows) and returns `truncated=true` when hit, so the model aggregates instead of dumping raw tables.
+- Returns SQL errors to the model so it can fix and retry.
 
-```bash
-pytest -q
-```
+### 3. Numeric verification
+
+In `src/restaurant_agent/graph.py`, after the model drafts an answer, every `₹`/`Rs`/`INR` amount is compared with the numeric values returned by `run_sql` in that turn (plus values in the user's question, and simple sums/differences of returned figures; tolerance 2 paise):
+
+- If any amount does not match, the model gets one correction round with the mismatched figures listed.
+- If the amount still does not match, the answer falls back to a deterministic "exact figures returned by the query" message plus the full supporting table.
+- The final chat answer always includes the supporting data table and the SQL that produced it.
+
+### Golden values covered by tests
+
+Run `pytest -q` (15 tests).
+
+- Best outlet, Nov 2026 by net sales: **Koramangala — ₹24,01,319**; runner-up **Indiranagar — ₹23,48,949**
+- Zomato Oct 2026 cash-due view: expected **₹24,20,192.77**, received **₹23,00,066.65**, shortfall **₹1,20,126.12**; bank deposits **₹23,00,066.65**; 40 settlements; biggest cash-due gap **Whitefield ₹64,964.27**
+- Zomato Oct 2026 sales-cohort view: net sales **₹28,83,611.00**, total billed **₹30,27,791.55**, expected allocated **₹21,60,930.89**, received allocated **₹21,21,697.02**, shortfall allocated **₹39,233.87**; biggest allocated gap **Malleshwaram ₹33,349.97**
+- Vendor outstanding at 30 Nov 2026: **₹42,11,215.50**; not yet due **₹23,51,132.80**; overdue **₹18,60,082.70** (1–30: ₹12,57,222.10; 31–60: ₹3,26,424.80; 61–90: ₹2,76,435.80; 90+: ₹0)
+- Pay vendors due within 7 days (cutoff 7 Dec 2026): **₹28,52,913.70** outflow; bank balance **₹1,91,65,031.95 → ₹1,63,12,118.25** (50 bills, 38 vendors). Pay all outstanding: **₹42,11,215.50** → bank **₹1,49,53,816.45**
+- Catering receivables: **₹14,20,172.60** total, **₹4,47,156.50** overdue across **7** of **19** invoices
+- Bank Oct 2026: deposits **₹1,41,24,039.42**, withdrawals **₹93,89,155.50**, net **₹47,34,883.92** across 733 transactions
+- Cash reconciliation Nov 2026: POS cash **₹21,92,129**, UPI **₹47,48,603.20**, petty cash without bill **₹13,150**, net variance **-₹4,180**, bank cash deposits **₹21,30,345** (96 rows)
 
 ## Metric definitions and assumptions
 
 ### Agent payouts vs sales
 
-Two bases are shown because weekly settlements straddle months:
+Two bases are exposed; answers state which one is used:
 
-1. **Cash-due view:** settlements whose `Payout date` falls in the month. This answers “what cash was due/received in October?”
-2. **Sales-cohort view:** Daily sales dated in the month. Overlapping settlements are allocated by daily Net-sales share inside the settlement period. This answers “what payout belongs to October sales?”
+1. **Cash-due view** (`aggregator_cash_due_monthly`, `aggregator_monthly_summary`): settlements whose `Payout date` falls in the month. Answers "what cash was due/received in October?"
+2. **Sales-cohort view** (`aggregator_sales_cohort_monthly`, `aggregator_outlet_monthly`, `aggregator_monthly_summary`): Daily sales dated in the month. Weekly settlements overlapping month-end are allocated by each day's share of Net sales inside the settlement period. Ads/TDS/penalties exist only on settlement statements and are allocated the same way, so these figures are labelled allocated.
 
 Other rules:
 
-- Settlement `Net order value` ties to Daily sales **Net sales**, not Total billed. Expected payout therefore excludes the 5% GST-on-sales difference.
-- Ads/promotions and TDS exist only on settlement statements, so they are allocated to straddling sales periods by Net-sales share.
-- Shortfall is recomputed as `Payout expected − Amount received`. The sheet `Difference` column is blank for “Not received” and “Pending” rows and must not be summed blindly.
-
-For Oct 2026 Zomato, the cash-due shortfall is ₹1,20,126.12. The largest outlet gap depends on basis: Whitefield on the cash-due basis; Malleshwaram on the allocated October-sales basis. The answer states the basis for each figure.
+- Settlement `Net order value` ties to Daily sales **Net sales**, not Total billed; expected payout therefore excludes the 5% GST on sales.
+- Shortfall is always `Payout expected − Amount received`. Individual unpaid/part-paid settlements and status/remarks are in `aggregator_shortfall_settlements`.
+- For Oct 2026 Zomato the cash-due shortfall is ₹1,20,126.12 and the allocated October-sales shortfall is ₹39,233.87. The biggest outlet gap depends on basis: Whitefield on cash-due, Malleshwaram on allocated sales-cohort.
 
 ### Best outlet
 
-“Best” defaults to **Net sales** (Gross − Discounts − Loyalty redeemed) across all channels. “Last month” is resolved to the latest complete month present in the data if no later data exists; for a December 2026 ask that is Nov 2026. Central Kitchen has no sales rows and is excluded from the outlet ranking.
+Defaults to **Net sales** (Gross − Discounts − Loyalty redeemed) summed across all channels. "Last month" resolves to the latest month present in the data (Nov 2026). Central Kitchen / Staff Canteen have no Daily sales rows and are not ranked.
 
 ### Vendors and cash scenarios
 
-- Outstanding = Purchase invoice total − Amount paid.
-- Rows are grouped by Vendor ID; bill-name variants are handled by joining to the vendor master.
-- Ageing is computed from Due date. As in the sheet formulas, a bill due exactly on the as-of date is “not yet due”.
-- Cash scenarios use the latest bank balance on or before the as-of date (30 Nov 2026 by default). They assume no payments/receipts after that date other than the hypothetical outflow, and do not count future receivables as cash until collected.
+- Outstanding = Purchase invoice total − Amount paid; grouped by Vendor ID and labelled with the vendor-master name (bill-name variants are handled by the join).
+- Ageing uses Due date relative to the latest bank statement date (2026-11-30). As in the sheet formulas, a bill due exactly on the as-of date is not yet due; overdue buckets are 1–30, 31–60, 61–90, 90+.
+- `vendor_cash_scenarios` precomputes horizons of 0, 7, 14, 30 days; `vendor_pay_all_scenario` covers all outstanding. Bank balance is the latest statement balance (30 Nov 2026). Scenarios assume no payments/receipts after that date other than the hypothetical outflow and do not count future receivables as cash.
 
-### Catering and cash reconciliation
+### Catering, bank and cash reconciliation
 
-- Catering ageing is computed from Due date and Balance, because some part-paid invoices are past due even though their sheet status is not “Overdue”.
-- Cash questions reconcile POS cash/UPI, petty-cash withdrawals before deposit, Cash-UPI variance remarks and bank cash deposits. Exact same-day matching is not expected because deposits lag by 2–3 days and some bank narrations name only the cashier.
+- Catering ageing is computed from Due date and Balance because part-paid invoices can be past due even when status is not "Overdue".
+- Cash is deposited every 2–3 days and some narrations name only the cashier, so POS cash and monthly bank cash deposits do not match exactly.
+
+### Relative dates
+
+Static data: sale dates 1 Sep–30 Nov 2026; latest month label `Nov-2026`; latest bank/as-of date `2026-11-30`. "Last month" maps to the latest month in the data; "this week" in a pay-vendors question maps to `horizon_days = 7` (cutoff 2026-12-07).
+
+## Curated views
+
+| Area | Views |
+|---|---|
+| Sales | `sales_monthly_outlet_channel`, `sales_monthly_outlet` |
+| Aggregator | `aggregator_settlements_enriched`, `aggregator_cash_due_monthly`, `aggregator_shortfall_settlements`, `bank_aggregator_deposits_monthly`, `aggregator_sales_cohort_monthly`, `aggregator_outlet_monthly`, `aggregator_monthly_summary` |
+| Vendors | `vendor_open_invoices`, `vendor_ageing_by_vendor`, `vendor_payable_totals`, `vendor_cash_scenarios`, `vendor_pay_all_scenario` |
+| Catering | `catering_open_invoices`, `catering_receivable_totals` |
+| Bank / cash | `bank_daily_closing`, `bank_latest_balance`, `bank_monthly_summary`, `bank_monthly_categories`, `cash_reconciliation_monthly`, `bank_cash_deposits_monthly` |
+
+Raw tables remain queryable for questions not covered by views (`daily_sales`, `aggregator_payouts`, `purchase_invoices`, `vendors`, `catering_invoices`, `bank_statement`, `petty_cash`, `cash_upi_variance`, `outlets`, `bank_accounts`; audit tables `summary_cells`, `source_formulas`). The model sees full column lists and view descriptions in its system prompt.
 
 ## How AI is used
 
-- **LangGraph** owns the workflow: parse intent → execute tool → verify → compose → optional export, with checkpointed state per chat for follow-ups.
-- **LangChain** provides structured intent extraction (when an LLM key/model is configured) and registers the financial functions as `StructuredTool`s.
-- If no LLM is configured, a deterministic rule-based intent parser is used, so the agent still runs locally and in tests.
-- The model never calculates amounts and is not asked to write free-form SQL against raw tables. Final figures are rendered by deterministic formatting code from tool JSON.
-
-Optional LangSmith tracing can be enabled by the user’s environment; it is not required.
+- **LangGraph** owns the loop: `agent → tools → agent → finalize` with a conditional retry edge from `finalize → agent` for unverified amounts. Checkpointed state per chat gives follow-up memory ("What about September?", "Send that as a PDF").
+- **LangChain** provides the chat model (`init_chat_model`, e.g. `LLM_MODEL=gpt-4o-mini`, `LLM_PROVIDER=openai`, `OPENAI_API_KEY` or `LLM_API_KEY`) and `StructuredTool` definitions for `run_sql` and `export_last_result`, bound with `model.bind_tools(...)`. Non-OpenAI providers also need their LangChain integration package installed (for example `langchain-anthropic`).
+- The LLM decides which views to query, writes SQL, and explains results. It does not do the metric arithmetic; numbers are verified against tool output and rendered into the supporting table by deterministic code.
+- **An LLM key is required** for the agent to answer questions. Without it, `/health` still reports the database as ready and `/ask` returns a configuration message. Tests use a scripted fake chat model, so they run offline.
+- Voice notes need `OPENAI_API_KEY` (Whisper API) or the optional local `faster-whisper` package.
 
 ## Local setup
 
@@ -116,6 +151,8 @@ pip install -r requirements-dev.txt   # optional: pytest + faster-whisper
 ```
 
 Set `PYTHONPATH` to `src` (PowerShell: `$env:PYTHONPATH = "src"`; POSIX: `export PYTHONPATH=src`).
+
+Set at least `LLM_MODEL` and one of `OPENAI_API_KEY` / `LLM_API_KEY`. You can copy `.env.example` to `.env` (loaded automatically from the repo root; real environment variables take precedence), or export the variables in your shell.
 
 Ingest the workbook (default: `Restaurant chain dummy data Sep-Nov 2026.xlsx` in the repo root; override with `DATA_PATH`):
 
@@ -136,9 +173,9 @@ Run the API:
 uvicorn restaurant_agent.api:app --reload --port 8000
 ```
 
-Endpoints: `GET /health`, `POST /ask`, `POST /telegram/webhook`.
+Endpoints: `GET /health`, `POST /ask` (returns `answer`, `sql`, `columns`, `rows`, `export_path`, `verification`), `POST /telegram/webhook`.
 
-Run tests:
+Run tests (no API key needed):
 
 ```bash
 pytest -q
@@ -149,15 +186,15 @@ pytest -q
 Local polling (simplest for a demo):
 
 ```bash
-# set TELEGRAM_BOT_TOKEN (and optionally OPENAI_API_KEY for Whisper API)
+# set TELEGRAM_BOT_TOKEN, LLM_MODEL, OPENAI_API_KEY (optional: same key covers Whisper voice notes)
 python -m restaurant_agent.telegram_adapter
 ```
 
 Hosted webhook:
 
 1. Deploy the Docker image (or `uvicorn restaurant_agent.api:app`) behind HTTPS.
-2. Set `TELEGRAM_BOT_TOKEN`, `LLM_MODEL`, `LLM_API_KEY`/`OPENAI_API_KEY`, and optionally `TELEGRAM_WEBHOOK_SECRET`.
-3. Point Telegram at `https://YOUR_HOST/telegram/webhook`. If using a webhook secret, pass the same value as Telegram’s `secret_token` when registering the webhook.
+2. Set `TELEGRAM_BOT_TOKEN`, `LLM_MODEL`, `LLM_PROVIDER`, `LLM_API_KEY`/`OPENAI_API_KEY`, and optionally `TELEGRAM_WEBHOOK_SECRET`.
+3. Point Telegram at `https://YOUR_HOST/telegram/webhook`. If using a webhook secret, pass the same value as Telegram's `secret_token` when registering the webhook.
 
 Voice notes are transcribed and answered. PSTN-style phone calls are not implemented; spoken questions are supported via voice notes.
 
@@ -165,17 +202,19 @@ Voice notes are transcribed and answered. PSTN-style phone calls are not impleme
 
 1. Ask the Zomato October payout-vs-sales question; show cash-due and sales-cohort figures.
 2. Follow up with the per-outlet biggest-gap comparison.
-3. Ask for overdue vendors and the “pay this week” cash impact.
+3. Ask for overdue vendors and the "pay this week" cash impact.
 4. Send one question as a Telegram voice note (e.g. best outlet last month).
-5. Ask “Send that as a PDF” and open the generated file.
+5. Ask "Send that as a PDF" and open the generated file.
 
 ## Limitations
 
 - Static dummy data only (Sep–Nov 2026); no live POS, bank, aggregator or accounting connections.
 - Read-only agent: it does not make payments, edit invoices or contact vendors/aggregators.
-- Relative dates are anchored to the latest data available in the workbook.
+- Relative dates are anchored to the latest data in the workbook.
 - Month-straddling settlement allocations for lump-sum ads/penalties are estimates by Net-sales share and are labelled as allocated.
-- No WhatsApp adapter is included; Telegram was chosen for a frictionless public bot link. The same LangGraph agent can be reused behind another channel adapter.
+- Messy-input clean-up (outlet/vendor aliases, bill-name variants, mixed dates, Total rows) happens at ingestion; raw Excel quirks are not re-interpreted at query time.
+- Live answers require an LLM API key; only the deterministic tests and SQL layer run without one.
+- No WhatsApp adapter; Telegram was chosen for a frictionless public bot link. The same LangGraph agent can be reused behind another channel adapter.
 
 ## Project structure
 
@@ -183,14 +222,16 @@ Voice notes are transcribed and answered. PSTN-style phone calls are not impleme
 src/restaurant_agent/
   config.py          environment/settings and workbook discovery
   excel_reader.py    XLSX values/formulas, dates, money and ID parsing
-  ingest.py          DuckDB schema, loading, views and quality checks
-  tools.py           deterministic finance metric tools + LangChain StructuredTools
-  intents.py         structured intent schema, LLM extraction and rule fallback
-  graph.py           LangGraph workflow and checkpointed follow-up state
+  ingest.py          DuckDB schema, loading and quality checks
+  views.py           curated view SQL, descriptions and schema text for the prompt
+  sql.py             guarded read-only SQL runner and dataset context
+  prompts.py         system prompt (tool rules, metric definitions, answer rules)
+  tools.py           LangChain StructuredTools: run_sql, export_last_result
+  graph.py           LangGraph tool loop, checkpointer, numeric verifier
   speech.py          Whisper API / faster-whisper transcription
   exports.py         PDF and Word generation
   telegram_adapter.py Telegram polling handlers
   api.py             FastAPI /ask, /health and Telegram webhook
-  cli.py             local interactive/one-shot CLI
-tests/test_agent.py  golden reconciliation, follow-up and export tests
+  cli.py             local one-shot/interactive CLI
+tests/test_agent.py  golden view tests, SQL guard tests, scripted-model agent tests, export tests
 ```

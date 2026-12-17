@@ -8,8 +8,15 @@ from typing import Any
 import duckdb
 
 
-def connect_duckdb(path: Path | str, read_only: bool = False):
+def connect_duckdb(path: Path | str, read_only: bool = False, config: dict[str, Any] | None = None):
+    if config:
+        return duckdb.connect(str(path), read_only=read_only, config=config)
     return duckdb.connect(str(path), read_only=read_only)
+
+
+def connect_readonly(path: Path | str):
+    """Read-only DuckDB connection with file/external access disabled (for LLM SQL)."""
+    return connect_duckdb(path, read_only=True, config={"enable_external_access": "false"})
 
 
 def table_exists(conn, table: str) -> bool:
@@ -24,7 +31,7 @@ def database_ready(path: Path) -> bool:
     if not path.exists() or path.stat().st_size == 0:
         return False
     try:
-        conn = connect_duckdb(path, read_only=True)
+        conn = connect_readonly(path)
         try:
             ready = table_exists(conn, "daily_sales") and table_exists(conn, "purchase_invoices")
             if not ready:

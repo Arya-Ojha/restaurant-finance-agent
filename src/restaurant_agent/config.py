@@ -44,8 +44,28 @@ class Settings:
         return self.llm_api_key or self.openai_api_key
 
 
+def _load_dotenv(path: Path) -> None:
+    """Populate os.environ from a simple KEY=VALUE .env file without overriding real env vars."""
+    if not path.exists():
+        return
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 def get_settings(root: Path | None = None) -> Settings:
     root = Path(root).resolve() if root else repo_root()
+    _load_dotenv(root / ".env")
     data_path_env = os.getenv("DATA_PATH")
     data_path = Path(data_path_env) if data_path_env else _find_workbook(root)
     if not data_path.is_absolute():

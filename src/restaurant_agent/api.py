@@ -7,14 +7,14 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .config import Settings, get_settings
-from .db import connect_duckdb, ensure_database
+from .db import connect_readonly, ensure_database
 from .formatting import split_message
 from .graph import RestaurantAgent, build_agent
 from .speech import transcribe_audio
-from .tools import FinanceTools
+from .sql import ReadOnlySQL
 
 
 class AskRequest(BaseModel):
@@ -24,16 +24,18 @@ class AskRequest(BaseModel):
 
 class AskResponse(BaseModel):
     answer: str
-    intent: dict[str, Any]
-    tool_result: dict[str, Any]
+    sql: str | None = None
+    columns: list[str] = Field(default_factory=list)
+    rows: list[dict[str, Any]] = Field(default_factory=list)
     export_path: str | None = None
+    verification: dict[str, Any] = Field(default_factory=dict)
 
 
 def create_app(
     settings: Settings | None = None,
     *,
     agent: RestaurantAgent | None = None,
-    tools: FinanceTools | None = None,
+    sql: ReadOnlySQL | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
 
@@ -41,14 +43,16 @@ def create_app(
     async def lifespan(app: FastAPI):
         app.state.settings = settings
         app.state.agent = agent
-        app.state.tools = tools
+        app.state.sql = sql
         app.state._owned_conn = None
         if app.state.agent is None:
             ensure_database(settings)
-            conn = connect_duckdb(settings.duckdb_path, read_only=True)
+            conn = connect_readonly(settings.duckdb_path)
             app.state._owned_conn = conn
-            app.state.tools = FinanceTools(conn)
-            app.state.agent = build_agent(settings, app.state.tools)
+            app.state.sql = ReadOnlySQL(conn)
+            app.state.agent = build_agent(settings, app.state.sql)
+        elif app.state.sql is None:
+            app.state.sql = getattr(app.state.agent, "sql", None)
         yield
         if app.state._owned_conn is not None:
             app.state._owned_conn.close()
@@ -56,31 +60,42 @@ def create_app(
     app = FastAPI(title="Restaurant Finance Agent", lifespan=lifespan)
     app.state.settings = settings
     app.state.agent = agent
-    app.state.tools = tools
+    app.state.sql = sql
     app.state._owned_conn = None
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
-        tools_obj = getattr(app.state, "tools", None)
-        if tools_obj is None:
+        sql_runner = getattr(app.state, "sql", None)
+        if sql_runner is None:
             return {"ok": False, "database_ready": False, "llm_configured": settings.llm_configured}
         try:
-            rows = tools_obj.conn.execute("SELECT COUNT(*) FROM daily_sales").fetchone()[0]
+            rows = sql_runner.conn.execute("SELECT COUNT(*) FROM daily_sales").fetchone()[0]
+            views = sql_runner.conn.execute(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_type = 'VIEW'"
+            ).fetchone()[0]
             return {
                 "ok": True,
                 "database_ready": True,
                 "daily_sales_rows": int(rows),
+                "views": int(views),
                 "llm_configured": settings.llm_configured,
                 "telegram_configured": bool(settings.telegram_bot_token),
             }
         except Exception as exc:
-            return {"ok": False, "database_ready": False, "error": str(exc), "llm_configured": settings.llm_configured}
+            return {
+                "ok": False,
+                "database_ready": False,
+                "error": str(exc),
+                "llm_configured": settings.llm_configured,
+            }
 
     @app.post("/ask", response_model=AskResponse)
     async def ask(payload: AskRequest) -> AskResponse:
         agent_obj = getattr(app.state, "agent", None)
         if agent_obj is None:
             raise HTTPException(status_code=503, detail="Agent is not initialised")
+        if not payload.text.strip():
+            raise HTTPException(status_code=422, detail="text must not be empty")
         result = await agent_obj.ask(payload.chat_id, payload.text)
         return AskResponse(**result)
 

@@ -23,6 +23,7 @@ from .excel_reader import (
     text_id,
     text_or_empty,
 )
+from .views import create_views, drop_views
 
 TABLE_DDL: dict[str, list[str]] = {
     "outlets": [
@@ -125,59 +126,11 @@ def _insert(conn, table: str, rows: list[tuple[Any, ...]]) -> None:
 
 
 def _create_schema(conn) -> None:
-    for view in (
-        "bank_daily_closing", "vendor_open_invoices", "aggregator_settlements_enriched",
-        "sales_monthly_outlet_channel",
-    ):
-        conn.execute(f"DROP VIEW IF EXISTS {view}")
+    drop_views(conn)
     for table, definitions in TABLE_DDL.items():
         conn.execute(f"DROP TABLE IF EXISTS {table}")
         conn.execute(f"CREATE TABLE {table} ({', '.join(definitions)})")
-    conn.execute(
-        """
-        CREATE VIEW sales_monthly_outlet_channel AS
-        SELECT date_trunc('month', sale_date) AS sale_month, month_label, outlet_name, channel,
-               SUM(orders) AS orders, SUM(gross_sales) AS gross_sales,
-               SUM(discounts) AS discounts, SUM(loyalty_redeemed) AS loyalty_redeemed,
-               SUM(net_sales) AS net_sales, SUM(gst_sales) AS gst_sales,
-               SUM(total_billed) AS total_billed, SUM(cash_amount) AS cash_amount,
-               SUM(upi_amount) AS upi_amount, SUM(card_amount) AS card_amount,
-               SUM(collected_by_aggregator_or_credit) AS collected_by_aggregator_or_credit,
-               SUM(commission) AS commission, SUM(gst_on_commission) AS gst_on_commission,
-               SUM(penalties) AS penalties
-        FROM daily_sales
-        GROUP BY sale_month, month_label, outlet_name, channel
-        """
-    )
-    conn.execute(
-        """
-        CREATE VIEW aggregator_settlements_enriched AS
-        SELECT a.*, o.outlet_code, o.upi_mid, o.card_mid, o.manager AS outlet_manager
-        FROM aggregator_payouts a
-        LEFT JOIN outlets o
-          ON (a.aggregator = 'Swiggy' AND a.restaurant_id = o.swiggy_restaurant_id)
-          OR (a.aggregator = 'Zomato' AND a.restaurant_id = o.zomato_restaurant_id)
-        """
-    )
-    conn.execute(
-        """
-        CREATE VIEW vendor_open_invoices AS
-        SELECT p.*, v.vendor_name AS vendor_name_master, v.status AS vendor_status,
-               v.credit_days AS vendor_credit_days
-        FROM purchase_invoices p
-        LEFT JOIN vendors v ON p.vendor_id = v.vendor_id
-        WHERE p.balance_due > 0
-        """
-    )
-    conn.execute(
-        """
-        CREATE VIEW bank_daily_closing AS
-        SELECT txn_date, arg_max(balance, source_row) AS closing_balance,
-               SUM(deposit) AS deposits, SUM(withdrawal) AS withdrawals
-        FROM bank_statement
-        GROUP BY txn_date
-        """
-    )
+    create_views(conn)
 
 
 def _parse_workbook(data_path: Path) -> dict[str, list[tuple[Any, ...]]]:

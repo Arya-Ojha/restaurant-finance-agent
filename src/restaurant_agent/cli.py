@@ -5,9 +5,9 @@ import asyncio
 import sys
 
 from .config import get_settings
-from .db import connect_duckdb, ensure_database
+from .db import connect_readonly, ensure_database
 from .graph import build_agent
-from .tools import FinanceTools
+from .sql import ReadOnlySQL
 
 
 async def _ask(agent, chat_id: str, text: str) -> None:
@@ -30,9 +30,9 @@ def main() -> None:
 
     settings = get_settings()
     ensure_database(settings, force=args.ingest)
-    conn = connect_duckdb(settings.duckdb_path, read_only=True)
+    conn = connect_readonly(settings.duckdb_path)
     try:
-        agent = build_agent(settings, FinanceTools(conn))
+        agent = build_agent(settings, ReadOnlySQL(conn))
         question = " ".join(args.question).strip()
         if question:
             asyncio.run(_ask(agent, args.chat_id, question))
