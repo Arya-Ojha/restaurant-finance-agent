@@ -3,7 +3,6 @@
 __pycache__
 .env
 .venv
-uv.lock
 data/*.duckdb
 data/*.sqlite
 data/*.sqlite-*
