@@ -4,6 +4,14 @@ A LangGraph tool-calling agent that answers ad-hoc finance questions from the du
 
 The LLM writes and interprets SQL; every number comes from DuckDB. A single guarded read-only SQL tool runs over curated views that encode the workbook's metric definitions, and a numeric verifier checks every rupee amount in the drafted answer against the query result.
 
+## Live demo
+
+- **Telegram bot:** [@NammaOota_bot](https://t.me/NammaOota_bot) — text questions and voice notes
+- **API health:** https://restaurant-finance-agent.onrender.com/health
+- **API:** https://restaurant-finance-agent.onrender.com (`POST /ask`)
+
+The hosted service runs on Render's free plan. It spins down after 15 minutes without traffic, so the first request or Telegram message after idle can take a few minutes while the instance starts and the DuckDB database is rebuilt from the workbook. Replies are fast once it is warm.
+
 ## Architecture
 
 ```text
@@ -194,7 +202,7 @@ LANGSMITH_PROJECT=restaurant-finance-agent
 - Tracing is enabled only when tracing is truthy **and** `LANGSMITH_API_KEY` is present; otherwise `LANGSMITH_TRACING` is forced to `false` so a dangling flag does not cause failed uploads.
 - `LANGSMITH_API_KEY` is separate from `LLM_API_KEY`/`OPENAI_API_KEY`.
 - `GET /health` reports `langsmith_enabled` and `langsmith_project`.
-- The LangSmith SDK is a dependency of `langchain-core` and is listed explicitly in `requirements.txt`; tests run offline with tracing disabled.
+- The LangSmith SDK is a dependency of `langchain-core` and is listed explicitly in `pyproject.toml`; tests run offline with tracing disabled.
 
 ## LLM providers
 
@@ -212,7 +220,7 @@ LLM_PROVIDER=groq
 LLM_API_KEY=your-groq-key
 ```
 
-- `langchain-google-genai` and `langchain-groq` are included in `requirements.txt`.
+- `langchain-google-genai` and `langchain-groq` are declared as optional extras in `pyproject.toml` and are installed in the Docker image with `uv sync --extra all-llm`.
 - Use `LLM_PROVIDER=openai` only for OpenAI or generic OpenAI-compatible APIs, optionally with `LLM_BASE_URL` (or `OPENAI_BASE_URL`); `LLM_BASE_URL` is ignored for other providers.
 - Gemini's OpenAI-compatible endpoint is not recommended for this tool-calling agent: LangChain drops Gemini's `thought_signature` when replaying assistant tool calls, and Gemini then rejects the follow-up request with HTTP 400. The native `google_genai` provider preserves it.
 - `LLM_API_KEY` (or `OPENAI_API_KEY` as fallback) supplies the key; it is independent of `LANGSMITH_API_KEY` and the Cloudflare voice credentials.
@@ -279,6 +287,21 @@ Hosted webhook:
 1. Deploy the Docker image (or `uvicorn restaurant_agent.api:app`) behind HTTPS.
 2. Set `TELEGRAM_BOT_TOKEN`, `LLM_MODEL`, `LLM_PROVIDER`, `LLM_API_KEY`/`OPENAI_API_KEY`, optional `LLM_BASE_URL` for OpenAI-compatible providers, voice vars (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`) if using voice notes, and optionally `TELEGRAM_WEBHOOK_SECRET`.
 3. Point Telegram at `https://YOUR_HOST/telegram/webhook`. If using a webhook secret, pass the same value as Telegram's `secret_token` when registering the webhook.
+
+### Render deployment
+
+The public instance is a Docker web service on Render's free plan, auto-deployed from `main`:
+
+- **URL:** https://restaurant-finance-agent.onrender.com
+- **Health check:** `GET /health`
+- **Telegram webhook:** `https://restaurant-finance-agent.onrender.com/telegram/webhook`
+- **Build:** the `Dockerfile` runs `uv sync --locked --no-install-project --no-dev --extra all-llm`, then starts `uvicorn restaurant_agent.api:app` on `$PORT`.
+
+Free-plan caveats:
+
+- The service spins down after 15 minutes without traffic. The next request wakes it, but startup also rebuilds the DuckDB database from the workbook (~80 seconds on the free instance), so the first response can take a few minutes.
+- The filesystem is ephemeral: the DuckDB database is rebuilt on each start, and generated PDF/Word exports are lost on restart or redeploy.
+- The Telegram webhook does not need re-registration on ordinary redeploys; it only changes if the public host changes.
 
 Voice notes are transcribed and answered. PSTN-style phone calls are not implemented; spoken questions are supported via voice notes.
 
